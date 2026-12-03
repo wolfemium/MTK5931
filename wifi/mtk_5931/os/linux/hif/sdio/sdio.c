@@ -628,6 +628,38 @@ static int mtk_sdio_probe (
     }
     //printk(KERN_INFO DRV_NAME"sdio_enable_func done!\n");
 
+    /*
+     * After the driver ran once (module reload, failed probe), the chip is
+     * left with firmware loaded or powered down by it, and the whole-chip
+     * reset in wlanAdapterStart() cannot bring the PLL back: firmware
+     * download then times out ("Waiting for PLL Ready bit"). A cold chip
+     * reads WCIR.WLAN_READY=0 and WMCSR.DL_OK=0; otherwise power-cycle the
+     * card (sdio_pwrseq reset line + vmmc) as the Android board code did
+     * on Wi-Fi off/on. On the MK802 IV the MT6622 Bluetooth chip kept
+     * working through this (L2CAP ping after five reload cycles).
+     */
+    {
+        UINT_32 u4Wcir, u4Wmcsr;
+        int r1 = 0, r2 = 0;
+
+        sdio_claim_host(func);
+        u4Wcir = sdio_readl(func, MCR_WCIR, &r1);
+        u4Wmcsr = sdio_readl(func, MCR_WMCSR, &r2);
+        if (!r1 && !r2 &&
+            ((u4Wcir & WCIR_WLAN_READY) || (u4Wmcsr & WMCSR_DL_OK))) {
+            printk(KERN_INFO DRV_NAME "chip not in power-on state (WCIR=%08x WMCSR=%08x), power-cycling card\n",
+                   (unsigned int)u4Wcir, (unsigned int)u4Wmcsr);
+            ret = mmc_hw_reset(func->card);
+            if (ret >= 0)
+                ret = sdio_enable_func(func);
+        }
+        sdio_release_host(func);
+        if (ret) {
+            printk(KERN_ERR DRV_NAME "card power cycle failed: %d\n", ret);
+            goto out;
+        }
+    }
+
     if (pfWlanProbe((PVOID)func) != WLAN_STATUS_SUCCESS) {
         //printk(KERN_WARNING DRV_NAME"pfWlanProbe fail!call pfWlanRemove()\n");
         pfWlanRemove();

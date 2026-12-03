@@ -2543,6 +2543,47 @@ kalIsCardRemoved(
     // Linux MMC doesn't have removal notification yet
 }
 
+/* Optional fixed station MAC (the chip has no programmed address, so the
+ * driver otherwise derives one from the uptime tick each load).
+ * e.g. options mt5931 mac_addr=00:08:22:dc:a5:fb
+ */
+static char *mac_addr;
+module_param(mac_addr, charp, 0444);
+MODULE_PARM_DESC(mac_addr, "Fixed station MAC address");
+
+static int kalHexNibble(char c)
+{
+    if(c >= '0' && c <= '9')
+        return c - '0';
+    if(c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if(c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static BOOLEAN kalParseMacAddr(const char *pcStr, PUINT_8 aucAddr)
+{
+    int i;
+
+    if(pcStr == NULL || strlen(pcStr) != 17) {
+        return FALSE;
+    }
+    for(i = 0; i < 6; i++) {
+        int hi = kalHexNibble(pcStr[i * 3]);
+        int lo = kalHexNibble(pcStr[i * 3 + 1]);
+
+        if(hi < 0 || lo < 0) {
+            return FALSE;
+        }
+        if(i < 5 && pcStr[i * 3 + 2] != ':') {
+            return FALSE;
+        }
+        aucAddr[i] = (UINT_8) ((hi << 4) | lo);
+    }
+    return TRUE;
+}
+
 /*----------------------------------------------------------------------------*/
 /*!
  * \brief This routine is used to send command to firmware for overriding netweork address
@@ -2560,6 +2601,12 @@ kalRetrieveNetworkAddress(
     )
 {
     ASSERT(prGlueInfo);
+
+    if(mac_addr != NULL &&
+            kalParseMacAddr(mac_addr, (PUINT_8) prMacAddr)) {
+        /* The caller still rejects group and all-zero addresses. */
+        return TRUE;
+    }
 
     if(prGlueInfo->fgIsMacAddrOverride == FALSE) {
     #if !defined(CONFIG_X86)

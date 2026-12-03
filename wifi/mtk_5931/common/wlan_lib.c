@@ -1442,7 +1442,6 @@ wlanAdapterStart (
                 i = 0;
                 while(1) {
                     HAL_MCR_RD(prAdapter, MCR_WMCSR, &u4Value);
-                    printk("u4Value:%u\n", u4Value);
                     if (u4Value & WMCSR_INI_RDY) {
                         DBGLOG(INIT, TRACE, ("INIT-RDY detected\n"));
                         break;

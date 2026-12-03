@@ -400,6 +400,30 @@ mtk_cfg80211_del_key (
     return i4Rslt;
 }
 
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief Select the default (TX) key. Not supported: the firmware has a
+ *        CMD_ID_DEFAULT_KEY_ID command but its payload is undocumented, and
+ *        WPA/WPA2 key installation marks the TX key in add_key itself.
+ *        Declared so cfg80211 accepts add_key without a WARN at wiphy_new().
+ *
+ * @retval -EOPNOTSUPP
+ */
+/*----------------------------------------------------------------------------*/
+int
+mtk_cfg80211_set_default_key (
+    struct wiphy *wiphy,
+    struct net_device *ndev,
+    int link_id,
+    u8 key_index,
+    bool unicast,
+    bool multicast
+    )
+{
+    return -EOPNOTSUPP;
+}
+
+
 
 
 

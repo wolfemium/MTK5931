@@ -847,6 +847,7 @@ static struct cfg80211_ops mtk_wlan_ops = {
     .add_key                = mtk_cfg80211_add_key,
     .get_key                = mtk_cfg80211_get_key,
     .del_key                = mtk_cfg80211_del_key,
+    .set_default_key        = mtk_cfg80211_set_default_key,
     .get_station            = mtk_cfg80211_get_station,
     .scan                   = mtk_cfg80211_scan,
     .connect                = mtk_cfg80211_connect,
