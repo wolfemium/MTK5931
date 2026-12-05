@@ -1557,6 +1557,13 @@ wlanHardStartXmit(
         return NETDEV_TX_OK;
     }
 
+    /* The driver keeps its queue link and packet flags (TID, 1X, PAL, P2P,
+     * header/frame length, arrival time) in skb->cb and sets the flags with
+     * |=. The stack hands us whatever its own layers left there, so clear it:
+     * stray bits made data frames look like P2P/PAL (leaking the per-queue
+     * pending count until the subqueue stayed stopped) or 802.1X/802.11. */
+    memset(prSkb->cb, 0, sizeof(prSkb->cb));
+
     prQueueEntry = (P_QUE_ENTRY_T) GLUE_GET_PKT_QUEUE_ENTRY(prSkb);
     prTxQueue = &prGlueInfo->rTxQueue;
 
