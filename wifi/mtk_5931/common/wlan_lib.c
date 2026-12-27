@@ -4457,6 +4457,8 @@ wlanQueryNicCapability(
     prAdapter->fgIsEfuseValid             = (BOOLEAN)prEventNicCapability->ucEfuseValid;
     prAdapter->fgIsEmbbededMacAddrValid   = (BOOLEAN)prEventNicCapability->ucMacAddrValid;
 
+    printk(KERN_INFO "mt5931: chip %04x firmware %04x\n",
+           prAdapter->rVerInfo.u2FwProductID, prAdapter->rVerInfo.u2FwOwnVersion);
 
 #if CFG_ENABLE_CAL_LOG
     DBGLOG(INIT, INFO, (" RF CAL FAIL  = (%d),BB CAL FAIL  = (%d)\n",

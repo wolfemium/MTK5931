@@ -150,6 +150,9 @@
 #endif
 
 #include <linux/mm.h>
+#include <linux/err.h>
+#include <linux/slab.h>
+#include <linux/sched/task_stack.h>
 //#ifndef CONFIG_X86  modify by Nicolas Luo
 #ifdef CONFIG_ARM
 #include <asm/memory.h>
@@ -430,6 +433,33 @@ static INT32 mtk_sdio_interrupt(MTK_WCN_HIF_SDIO_CLTCTX cltCtx)
 #else
 
 static unsigned int in_interrupt = 0;
+
+#if (MTK_WCN_HIF_SDIO == 0)
+/*
+ * The SDIO host reads and writes the buffer by DMA, so it must be in the linear
+ * map. The callers in common/ pass buffers on the stack for the responses during
+ * start-up. With CONFIG_VMAP_STACK those are vmalloc addresses: the DMA then goes
+ * to an unrelated page and overwrites whatever lives there. A block mode transfer
+ * is also rounded up to whole blocks and can be longer than the buffer.
+ * Returns a buffer to use instead, NULL if pucBuf is fine, or an ERR_PTR.
+ */
+static PUINT_8
+sdioBounceBuffer (
+    PUINT_8         pucBuf,
+    unsigned int    u4XferLen,
+    unsigned int    u4BufSize
+    )
+{
+    PUINT_8 pucBounce;
+
+    if (virt_addr_valid(pucBuf) && !object_is_on_stack(pucBuf) && u4XferLen <= u4BufSize) {
+        return NULL;
+    }
+
+    pucBounce = kzalloc(u4XferLen, GFP_KERNEL);
+    return pucBounce ? pucBounce : ERR_PTR(-ENOMEM);
+}
+#endif
 
 static void mtk_sdio_interrupt(struct sdio_func *func)
 {
@@ -1217,6 +1247,7 @@ kalDevPortRead (
 
 #if (MTK_WCN_HIF_SDIO == 0)
     struct sdio_func *prSdioFunc = NULL;
+    PUINT_8 pucBounce;
 #endif
 
     #if DBG
@@ -1236,10 +1267,6 @@ kalDevPortRead (
 
     ASSERT(prSdioFunc->cur_blksize > 0);
 
-    if (!in_interrupt) {
-        sdio_claim_host(prSdioFunc);
-    }
-
     /* Split buffer into multiple single block to workaround hifsys */
     while (count >= prSdioFunc->cur_blksize) {
         count -= prSdioFunc->cur_blksize;
@@ -1247,6 +1274,19 @@ kalDevPortRead (
     }
     if (count > 0 && bNum > 0) {
         bNum++;
+    }
+
+    pucBounce = sdioBounceBuffer(pucBuf, bNum > 0 ? prSdioFunc->cur_blksize * bNum : count,
+                                 u2ValidOutBufSize);
+    if (IS_ERR(pucBounce)) {
+        return FALSE;
+    }
+    if (pucBounce) {
+        pucDst = pucBounce;
+    }
+
+    if (!in_interrupt) {
+        sdio_claim_host(prSdioFunc);
     }
 
     if (bNum > 0) {
@@ -1267,6 +1307,13 @@ kalDevPortRead (
 
     if (!in_interrupt) {
         sdio_release_host(prSdioFunc);
+    }
+
+    if (pucBounce) {
+        if (!ret) {
+            memcpy(pucBuf, pucBounce, min(u2Len, u2ValidOutBufSize));
+        }
+        kfree(pucBounce);
     }
 #else
 
@@ -1328,6 +1375,7 @@ kalDevPortWrite (
 
 #if (MTK_WCN_HIF_SDIO == 0)
     struct sdio_func *prSdioFunc = NULL;
+    PUINT_8 pucBounce;
 #endif
 
     #if DBG
@@ -1346,10 +1394,6 @@ kalDevPortWrite (
     prSdioFunc = prHifInfo->func;
     ASSERT(prSdioFunc->cur_blksize > 0);
 
-    if (!in_interrupt) {
-        sdio_claim_host(prSdioFunc);
-    }
-
     /* Split buffer into multiple single block to workaround hifsys */
     while (count >= prSdioFunc->cur_blksize) {
         count -= prSdioFunc->cur_blksize;
@@ -1357,6 +1401,20 @@ kalDevPortWrite (
     }
     if (count > 0 && bNum > 0) {
         bNum++;
+    }
+
+    pucBounce = sdioBounceBuffer(pucBuf, bNum > 0 ? prSdioFunc->cur_blksize * bNum : count,
+                                 u2ValidInBufSize);
+    if (IS_ERR(pucBounce)) {
+        return FALSE;
+    }
+    if (pucBounce) {
+        memcpy(pucBounce, pucBuf, min(u2Len, u2ValidInBufSize));
+        pucSrc = pucBounce;
+    }
+
+    if (!in_interrupt) {
+        sdio_claim_host(prSdioFunc);
     }
 
     if (bNum > 0) { // block mode
@@ -1379,6 +1437,8 @@ kalDevPortWrite (
     if (!in_interrupt) {
         sdio_release_host(prSdioFunc);
     }
+
+    kfree(pucBounce);
 #else
     /* Split buffer into multiple single block to workaround hifsys */
     while (count >= ((prGlueInfo->rHifInfo).prFuncInfo->blk_sz)) {

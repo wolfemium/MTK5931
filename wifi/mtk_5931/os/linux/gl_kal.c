@@ -1348,17 +1348,17 @@ kalIndicateStatusAndComplete (
 #endif
 
         netif_carrier_off(prGlueInfo->prDevHandler);
-        conn_state = xchg(&prGlueInfo->eConnState, MTK_CONN_IDLE);
+        /* This is only indicated for a link that was up. While connecting that is
+         * the previous link, torn down for the new one, and not a failure of the
+         * new one. Reporting it as such made cfg80211 miss the connection that
+         * follows, and then every later attempt failed in the same way.
+         */
+        conn_state = cmpxchg(&prGlueInfo->eConnState, MTK_CONN_CONNECTED, MTK_CONN_IDLE);
 
         if(prGlueInfo->fgIsRegistered == TRUE) {
             /* CFG80211 Indication */
             if(conn_state == MTK_CONN_CONNECTED) {
                 cfg80211_disconnected(prGlueInfo->prDevHandler, 0, NULL, 0, FALSE, GFP_KERNEL);
-            }
-            else if(conn_state == MTK_CONN_CONNECTING) {
-                cfg80211_connect_result(prGlueInfo->prDevHandler, NULL,
-                        NULL, 0, NULL, 0,
-                        WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
             }
         }
 
