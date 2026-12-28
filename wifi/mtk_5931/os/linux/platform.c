@@ -181,8 +181,11 @@ static int netdev_event(struct notifier_block *nb, unsigned long notification, v
         return NOTIFY_DONE;
     }
 
-    if ((strncmp(prDev->name, "p2p", 3) != 0) && (strncmp(prDev->name, "wlan", 4) != 0)) {
-        DBGLOG(REQ, INFO, ("netdev_event: xxx\n"));
+    if (fgIsUnderEarlierSuspend == false) {
+        return NOTIFY_DONE;
+    }
+
+    if (!wlanIsNetDevOwned(prDev)) {
         return NOTIFY_DONE;
     }
 
@@ -193,11 +196,6 @@ static int netdev_event(struct notifier_block *nb, unsigned long notification, v
         return NOTIFY_DONE;
     }
     ASSERT(prGlueInfo);
-
-    if (fgIsUnderEarlierSuspend == false) {
-        DBGLOG(REQ, INFO, ("netdev_event: PARAM_MEDIA_STATE_DISCONNECTED. (%d)\n", prGlueInfo->eParamMediaStateIndicated));
-        return NOTIFY_DONE;
-    }
 
 
 

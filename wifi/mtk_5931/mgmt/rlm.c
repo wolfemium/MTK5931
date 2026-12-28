@@ -1071,14 +1071,13 @@ rlmRecIeInfoForClient (
         prBssInfo->u2ObssScanInterval = 0;
     }
     else {
-        if (prObssScnParam->u2TriggerScanInterval < OBSS_SCAN_MIN_INTERVAL) {
-            prObssScnParam->u2TriggerScanInterval = OBSS_SCAN_MIN_INTERVAL;
-        }
-        if (prBssInfo->u2ObssScanInterval !=
-            prObssScnParam->u2TriggerScanInterval) {
+        UINT_16 u2Interval = prObssScnParam->u2TriggerScanInterval;
 
-            prBssInfo->u2ObssScanInterval =
-                prObssScnParam->u2TriggerScanInterval;
+        if (u2Interval < OBSS_SCAN_MIN_INTERVAL) {
+            u2Interval = OBSS_SCAN_MIN_INTERVAL;
+        }
+        if (prBssInfo->u2ObssScanInterval != u2Interval) {
+            prBssInfo->u2ObssScanInterval = u2Interval;
 
             /* Start timer to trigger OBSS scanning */
             cnmTimerStartTimer(prAdapter, &prBssInfo->rObssScanTimer,

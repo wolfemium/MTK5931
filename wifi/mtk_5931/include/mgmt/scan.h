@@ -828,7 +828,8 @@ scnFsmGenerateScanDoneMsg (
     IN P_ADAPTER_T          prAdapter,
     IN UINT_8               ucSeqNum,
     IN UINT_8               ucNetTypeIndex,
-    IN ENUM_SCAN_STATUS     eScanStatus
+    IN ENUM_SCAN_STATUS     eScanStatus,
+    IN BOOLEAN              fgIsObssScan
     );
 
 /*----------------------------------------------------------------------------*/

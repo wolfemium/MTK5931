@@ -1285,6 +1285,11 @@ aisFsmStateInit_JOIN (
             prBssDesc);
 
     prAisFsmInfo->prTargetStaRec = prStaRec;
+    if (!prStaRec) {
+        prBssDesc->fgIsConnecting = FALSE;
+        DBGLOG(AIS, ERROR, ("Failed to allocate STA_RECORD_T for JOIN\n"));
+        return;
+    }
 
     //4 <2.1> sync. to firmware domain
     cnmStaRecChangeState(prAdapter, prStaRec, STA_STATE_1);
@@ -1569,9 +1574,14 @@ aisFsmStateInit_IBSS_MERGE (
             NETWORK_TYPE_AIS_INDEX,
             prBssDesc);
 
-    prStaRec->fgIsMerging = TRUE;
-
     prAisFsmInfo->prTargetStaRec = prStaRec;
+    if (!prStaRec) {
+        prBssDesc->fgIsConnected = FALSE;
+        DBGLOG(AIS, ERROR, ("Failed to allocate STA_RECORD_T for IBSS_MERGE\n"));
+        return;
+    }
+
+    prStaRec->fgIsMerging = TRUE;
 
     //4 <2.1> sync. to firmware domain
     cnmStaRecChangeState(prAdapter, prStaRec, STA_STATE_1);
@@ -1897,9 +1907,6 @@ aisFsmSteps (
 #endif /* CFG_SUPPORT_ROAMING */
                     // reset retry count
                     prAisFsmInfo->ucConnTrialCount = 0;
-
-                    // abort connection trial
-                    prConnSettings->fgIsConnReqIssued = FALSE;
 
                     eNextState = AIS_STATE_NORMAL_TR;
                     fgIsTransition = TRUE;
@@ -2252,11 +2259,13 @@ aisFsmSteps (
 
         case AIS_STATE_DISCONNECTING:
             /* send for deauth frame for disconnection */
-            authSendDeauthFrame(prAdapter,
+            if (authSendDeauthFrame(prAdapter,
                     prAisBssInfo->prStaRecOfAP,
                     (P_SW_RFB_T)NULL,
                     REASON_CODE_DEAUTH_LEAVING_BSS,
-                    aisDeauthXmitComplete);
+                    aisDeauthXmitComplete) != WLAN_STATUS_SUCCESS) {
+                aisFsmStateAbort(prAdapter, DISCONNECT_REASON_CODE_NEW_CONNECTION, FALSE);
+            }
             break;
 
         default:
@@ -2950,10 +2959,12 @@ aisFsmRunEventFoundIBSSPeer (
             //4 <2.1> Get corresponding BSS_DESC_T
             prBssDesc = scanSearchBssDescByTA(prAdapter, prStaRec->aucMacAddr);
 
-            prAisFsmInfo->prTargetBssDesc = prBssDesc;
+            if (prBssDesc) {
+                prAisFsmInfo->prTargetBssDesc = prBssDesc;
 
-            //4 <2.2> Set the Next State of AIS FSM
-            eNextState = AIS_STATE_IBSS_MERGE;
+                //4 <2.2> Set the Next State of AIS FSM
+                eNextState = AIS_STATE_IBSS_MERGE;
+            }
         }
     }
         break;
@@ -2985,10 +2996,12 @@ aisFsmRunEventFoundIBSSPeer (
             //4 <4.1> Get corresponding BSS_DESC_T
             prBssDesc = scanSearchBssDescByTA(prAdapter, prStaRec->aucMacAddr);
 
-            prAisFsmInfo->prTargetBssDesc = prBssDesc;
+            if (prBssDesc) {
+                prAisFsmInfo->prTargetBssDesc = prBssDesc;
 
-            //4 <4.2> Set the Next State of AIS FSM
-            eNextState = AIS_STATE_IBSS_MERGE;
+                //4 <4.2> Set the Next State of AIS FSM
+                eNextState = AIS_STATE_IBSS_MERGE;
+            }
 
         }
     }
@@ -3882,14 +3895,19 @@ aisFsmRunEventJoinTimeout (
         aisFsmStateAbort_JOIN(prAdapter);
 
         /* 2. Increase Join Failure Count */
-        prAisFsmInfo->prTargetStaRec->ucJoinFailureCount++;
+        if (prAisFsmInfo->prTargetStaRec) {
+            prAisFsmInfo->prTargetStaRec->ucJoinFailureCount++;
 
-        if(prAisFsmInfo->prTargetStaRec->ucJoinFailureCount < JOIN_MAX_RETRY_FAILURE_COUNT) {
-            /* 3.1 Retreat to AIS_STATE_SEARCH state for next try */
-            eNextState = AIS_STATE_SEARCH;
+            if(prAisFsmInfo->prTargetStaRec->ucJoinFailureCount < JOIN_MAX_RETRY_FAILURE_COUNT) {
+                /* 3.1 Retreat to AIS_STATE_SEARCH state for next try */
+                eNextState = AIS_STATE_SEARCH;
+            }
+            else {
+                /* 3.2 Retreat to AIS_STATE_WAIT_FOR_NEXT_SCAN state for next try */
+                eNextState = AIS_STATE_WAIT_FOR_NEXT_SCAN;
+            }
         }
         else {
-            /* 3.2 Retreat to AIS_STATE_WAIT_FOR_NEXT_SCAN state for next try */
             eNextState = AIS_STATE_WAIT_FOR_NEXT_SCAN;
         }
         break;
@@ -3899,10 +3917,16 @@ aisFsmRunEventJoinTimeout (
         aisFsmReleaseCh(prAdapter);
         prAisFsmInfo->fgIsInfraChannelFinished = TRUE;
 
-        /* 2. process if there is pending scan */
+        /* 2. process if there is pending scan or roaming request */
         if(aisFsmIsRequestPending(prAdapter, AIS_REQUEST_SCAN, TRUE) == TRUE) {
             wlanClearScanningResult(prAdapter);
             eNextState = AIS_STATE_ONLINE_SCAN;
+        }
+        else if(aisFsmIsRequestPending(prAdapter, AIS_REQUEST_ROAMING_SEARCH, TRUE) == TRUE) {
+            eNextState = AIS_STATE_LOOKING_FOR;
+        }
+        else if(aisFsmIsRequestPending(prAdapter, AIS_REQUEST_ROAMING_CONNECT, TRUE) == TRUE) {
+            eNextState = AIS_STATE_SEARCH;
         }
 
         break;
@@ -4098,25 +4122,38 @@ aisFsmRunEventChGrant (
 
     if(prAisFsmInfo->eCurrentState == AIS_STATE_REQ_CHANNEL_JOIN &&
             prAisFsmInfo->ucSeqNumOfChReq == ucTokenID) {
+        UINT_32 u4JoinTimeout;
+
         /* 2. channel privilege has been approved */
         prAisFsmInfo->u4ChGrantedInterval = u4GrantInterval;
+        prAisFsmInfo->fgIsChannelGranted = TRUE;
 
         /* 3. state transition to join/ibss-alone/ibss-merge */
         /* 3.1 set timeout timer in cases join could not be completed */
+        u4JoinTimeout = (prAisFsmInfo->u4ChGrantedInterval > AIS_JOIN_CH_GRANT_THRESHOLD) ?
+            (prAisFsmInfo->u4ChGrantedInterval - AIS_JOIN_CH_GRANT_THRESHOLD) :
+            AIS_JOIN_CH_GRANT_THRESHOLD;
         cnmTimerStartTimer(prAdapter,
                 &prAisFsmInfo->rJoinTimeoutTimer,
-                prAisFsmInfo->u4ChGrantedInterval - AIS_JOIN_CH_GRANT_THRESHOLD);
+                u4JoinTimeout);
         /* 3.2 set local variable to indicate join timer is ticking */
         prAisFsmInfo->fgIsInfraChannelFinished = FALSE;
 
         /* 3.3 switch to join state */
         aisFsmSteps(prAdapter, AIS_STATE_JOIN);
-
-        prAisFsmInfo->fgIsChannelGranted = TRUE;
     }
-    else { /* mismatched grant */
-        /* 2. return channel privilege to CNM immediately */
-        aisFsmReleaseCh(prAdapter);
+    else { /* mismatched grant: return THIS granted token to CNM */
+        P_MSG_CH_ABORT_T prMsgChAbort =
+            (P_MSG_CH_ABORT_T)cnmMemAlloc(prAdapter, RAM_TYPE_MSG, sizeof(MSG_CH_ABORT_T));
+        if (prMsgChAbort) {
+            prMsgChAbort->rMsgHdr.eMsgId  = MID_MNY_CNM_CH_ABORT;
+            prMsgChAbort->ucNetTypeIndex  = NETWORK_TYPE_AIS_INDEX;
+            prMsgChAbort->ucTokenID       = ucTokenID;
+            mboxSendMsg(prAdapter,
+                    MBOX_ID_0,
+                    (P_MSG_HDR_T) prMsgChAbort,
+                    MSG_SEND_METHOD_BUF);
+        }
     }
 
     return;
@@ -4243,9 +4280,7 @@ aisDeauthXmitComplete (
     prAisFsmInfo = &(prAdapter->rWifiVar.rAisFsmInfo);
 
     if(prAisFsmInfo->eCurrentState == AIS_STATE_DISCONNECTING) {
-        if(rTxDoneStatus != TX_RESULT_DROPPED_IN_DRIVER) {
-            aisFsmStateAbort(prAdapter, DISCONNECT_REASON_CODE_NEW_CONNECTION, FALSE);
-        }
+        aisFsmStateAbort(prAdapter, DISCONNECT_REASON_CODE_NEW_CONNECTION, FALSE);
     }
     else {
         DBGLOG(AIS, WARN, ("DEAUTH frame transmitted without further handling"));

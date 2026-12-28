@@ -1186,7 +1186,8 @@ assocCheckRxReAssocRspFrameStatus (
            OID_802_11_ASSOCIATION_INFORMATION. */
         kalUpdateReAssocRspInfo(prAdapter->prGlueInfo,
                                (PUINT_8)&prAssocRspFrame->u2CapInfo,
-                               (UINT_32)(prSwRfb->u2PacketLen));
+                               (prSwRfb->u2PacketLen >= prSwRfb->u2HeaderLen) ?
+                                   (UINT_32)(prSwRfb->u2PacketLen - prSwRfb->u2HeaderLen) : 0);
 #endif
     }
 

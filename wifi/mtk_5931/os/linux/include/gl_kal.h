@@ -857,9 +857,9 @@ typedef UINT_32             KAL_WAKE_LOCK_T, *P_KAL_WAKE_LOCK_T;
 /*----------------------------------------------------------------------------*/
 #define kalCopyFrame(prGlueInfo, pvPacket, pucDestBuffer)   \
             {struct sk_buff *skb = (struct sk_buff *)pvPacket; \
-             memcpy(pucDestBuffer, skb->data, skb->len);}
+             skb_copy_bits(skb, 0, pucDestBuffer, skb->len);}
 
-#define kalGetTimeTick()                            jiffies_to_msecs(jiffies)
+#define kalGetTimeTick()                            ((UINT_32)ktime_to_ms(ktime_get_boottime()))
 
 #define kalPrint                                    printk
 
@@ -2091,6 +2091,11 @@ kalSetTimer(
 
 BOOLEAN
 kalCancelTimer(
+    IN P_GLUE_INFO_T    prGlueInfo
+    );
+
+BOOLEAN
+kalCancelTimerNoSync(
     IN P_GLUE_INFO_T    prGlueInfo
     );
 

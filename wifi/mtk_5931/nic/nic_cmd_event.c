@@ -734,26 +734,32 @@ nicCmdEventEnterRfTest(
 
     // 4. Block til firmware completed entering into RF test mode
     kalMsleep(500);
-    while(1) {
-        HAL_MCR_RD(prAdapter, MCR_WCIR, &u4Value);
+    {
+        UINT_32 u4PollCnt = 0;
+        while(1) {
+            HAL_MCR_RD(prAdapter, MCR_WCIR, &u4Value);
 
-        if (u4Value & WCIR_WLAN_READY) {
-            break;
-        }
-        else if(kalIsCardRemoved(prAdapter->prGlueInfo) == TRUE
-                || fgIsBusAccessFailed == TRUE) {
-            if (prCmdInfo->fgIsOid) {
-                /* Update Set Infomation Length */
-                kalOidComplete(prAdapter->prGlueInfo,
-                        prCmdInfo->fgSetQuery,
-                        prCmdInfo->u4SetInfoLen,
-                        WLAN_STATUS_NOT_SUPPORTED);
-
+            if (u4Value & WCIR_WLAN_READY) {
+                break;
             }
-            return;
+            else if(kalIsCardRemoved(prAdapter->prGlueInfo) == TRUE
+                    || fgIsBusAccessFailed == TRUE
+                    || u4PollCnt >= CFG_RESPONSE_POLLING_TIMEOUT) {
+                if (prCmdInfo->fgIsOid) {
+                    /* Update Set Infomation Length */
+                    kalOidComplete(prAdapter->prGlueInfo,
+                            prCmdInfo->fgSetQuery,
+                            prCmdInfo->u4SetInfoLen,
+                            WLAN_STATUS_NOT_SUPPORTED);
+
+                }
+                return;
+            }
+            else {
+                u4PollCnt++;
+                kalMsleep(10);
+            }
         }
-        else
-            kalMsleep(10);
     }
 
     // 5. Clear Interrupt Status
@@ -803,26 +809,31 @@ nicCmdEventLeaveRfTest(
 
     // 2. Block til firmware completed leaving from RF test mode
     kalMsleep(500);
-    while(1) {
-        HAL_MCR_RD(prAdapter, MCR_WCIR, &u4Value);
+    {
+        UINT_32 u4PollCnt = 0;
+        while(1) {
+            HAL_MCR_RD(prAdapter, MCR_WCIR, &u4Value);
 
-        if (u4Value & WCIR_WLAN_READY) {
-            break;
-        }
-        else if(kalIsCardRemoved(prAdapter->prGlueInfo) == TRUE
-                || fgIsBusAccessFailed == TRUE) {
-            if (prCmdInfo->fgIsOid) {
-                /* Update Set Infomation Length */
-                kalOidComplete(prAdapter->prGlueInfo,
-                        prCmdInfo->fgSetQuery,
-                        prCmdInfo->u4SetInfoLen,
-                        WLAN_STATUS_NOT_SUPPORTED);
-
+            if (u4Value & WCIR_WLAN_READY) {
+                break;
             }
-            return;
-        }
-        else {
-            kalMsleep(10);
+            else if(kalIsCardRemoved(prAdapter->prGlueInfo) == TRUE
+                    || fgIsBusAccessFailed == TRUE
+                    || u4PollCnt >= CFG_RESPONSE_POLLING_TIMEOUT) {
+                if (prCmdInfo->fgIsOid) {
+                    /* Update Set Infomation Length */
+                    kalOidComplete(prAdapter->prGlueInfo,
+                            prCmdInfo->fgSetQuery,
+                            prCmdInfo->u4SetInfoLen,
+                            WLAN_STATUS_NOT_SUPPORTED);
+
+                }
+                return;
+            }
+            else {
+                u4PollCnt++;
+                kalMsleep(10);
+            }
         }
     }
 
@@ -958,6 +969,11 @@ nicCmdEventQueryMcastAddr(
         prGlueInfo = prAdapter->prGlueInfo;
         prEventMacMcastAddr = (P_EVENT_MAC_MCAST_ADDR)(pucEventBuf);
 
+        if (prEventMacMcastAddr->u4NumOfGroupAddr > MAX_NUM_GROUP_ADDR) {
+            kalOidComplete(prGlueInfo, prCmdInfo->fgSetQuery, 0, WLAN_STATUS_FAILURE);
+            return;
+        }
+
         u4QueryInfoLen = prEventMacMcastAddr->u4NumOfGroupAddr * MAC_ADDR_LEN;
 
         // buffer length check
@@ -1070,11 +1086,15 @@ nicCmdEventQueryXmitOk(
             pu4Data = (PUINT_32) prCmdInfo->pvInformationBuffer;
             *pu4Data = (UINT_32) prEventStatistics->rTransmittedFragmentCount.QuadPart;
         }
-        else {
+        else if(prCmdInfo->u4InformationBufferLength >= sizeof(UINT_64)) {
             u4QueryInfoLen = sizeof(UINT_64);
 
             pu8Data = (PUINT_64) prCmdInfo->pvInformationBuffer;
             *pu8Data = prEventStatistics->rTransmittedFragmentCount.QuadPart;
+        }
+        else {
+            kalOidComplete(prGlueInfo, prCmdInfo->fgSetQuery, sizeof(UINT_32), WLAN_STATUS_BUFFER_TOO_SHORT);
+            return;
         }
 
         kalOidComplete(prGlueInfo,
@@ -1112,11 +1132,15 @@ nicCmdEventQueryRecvOk(
             pu4Data = (PUINT_32) prCmdInfo->pvInformationBuffer;
             *pu4Data = (UINT_32) prEventStatistics->rReceivedFragmentCount.QuadPart;
         }
-        else {
+        else if(prCmdInfo->u4InformationBufferLength >= sizeof(UINT_64)) {
             u4QueryInfoLen = sizeof(UINT_64);
 
             pu8Data = (PUINT_64) prCmdInfo->pvInformationBuffer;
             *pu8Data = prEventStatistics->rReceivedFragmentCount.QuadPart;
+        }
+        else {
+            kalOidComplete(prGlueInfo, prCmdInfo->fgSetQuery, sizeof(UINT_32), WLAN_STATUS_BUFFER_TOO_SHORT);
+            return;
         }
 
         kalOidComplete(prGlueInfo,
@@ -1153,11 +1177,15 @@ nicCmdEventQueryXmitError(
             pu4Data = (PUINT_32) prCmdInfo->pvInformationBuffer;
             *pu4Data = (UINT_32) prEventStatistics->rFailedCount.QuadPart;
         }
-        else {
+        else if(prCmdInfo->u4InformationBufferLength >= sizeof(UINT_64)) {
             u4QueryInfoLen = sizeof(UINT_64);
 
             pu8Data = (PUINT_64) prCmdInfo->pvInformationBuffer;
             *pu8Data = (UINT_64) prEventStatistics->rFailedCount.QuadPart;
+        }
+        else {
+            kalOidComplete(prGlueInfo, prCmdInfo->fgSetQuery, sizeof(UINT_32), WLAN_STATUS_BUFFER_TOO_SHORT);
+            return;
         }
 
         kalOidComplete(prGlueInfo,
@@ -1196,12 +1224,16 @@ nicCmdEventQueryRecvError(
             *pu4Data = (UINT_32) prEventStatistics->rFCSErrorCount.QuadPart;
             // @FIXME, RX_ERROR_DROP_COUNT/RX_FIFO_FULL_DROP_COUNT is not calculated
         }
-        else {
+        else if(prCmdInfo->u4InformationBufferLength >= sizeof(UINT_64)) {
             u4QueryInfoLen = sizeof(UINT_64);
 
             pu8Data = (PUINT_64) prCmdInfo->pvInformationBuffer;
             *pu8Data = prEventStatistics->rFCSErrorCount.QuadPart;
             // @FIXME, RX_ERROR_DROP_COUNT/RX_FIFO_FULL_DROP_COUNT is not calculated
+        }
+        else {
+            kalOidComplete(prGlueInfo, prCmdInfo->fgSetQuery, sizeof(UINT_32), WLAN_STATUS_BUFFER_TOO_SHORT);
+            return;
         }
 
         kalOidComplete(prGlueInfo,
@@ -1281,11 +1313,15 @@ nicCmdEventQueryRecvCrcError(
             pu4Data = (PUINT_32) prCmdInfo->pvInformationBuffer;
             *pu4Data = (UINT_32) prEventStatistics->rFCSErrorCount.QuadPart;
         }
-        else {
+        else if(prCmdInfo->u4InformationBufferLength >= sizeof(UINT_64)) {
             u4QueryInfoLen = sizeof(UINT_64);
 
             pu8Data = (PUINT_64) prCmdInfo->pvInformationBuffer;
             *pu8Data = prEventStatistics->rFCSErrorCount.QuadPart;
+        }
+        else {
+            kalOidComplete(prGlueInfo, prCmdInfo->fgSetQuery, sizeof(UINT_32), WLAN_STATUS_BUFFER_TOO_SHORT);
+            return;
         }
 
         kalOidComplete(prGlueInfo,
@@ -1359,17 +1395,24 @@ nicCmdEventQueryXmitOneCollision(
     if (prCmdInfo->fgIsOid) {
         prGlueInfo = prAdapter->prGlueInfo;
 
+        UINT_64 u8OneCollision = (prEventStatistics->rRetryCount.QuadPart >= prEventStatistics->rMultipleRetryCount.QuadPart) ?
+            (prEventStatistics->rRetryCount.QuadPart - prEventStatistics->rMultipleRetryCount.QuadPart) : 0;
+
         if(prCmdInfo->u4InformationBufferLength == sizeof(UINT_32)) {
             u4QueryInfoLen = sizeof(UINT_32);
 
             pu4Data = (PUINT_32) prCmdInfo->pvInformationBuffer;
-            *pu4Data = (UINT_32) (prEventStatistics->rMultipleRetryCount.QuadPart - prEventStatistics->rRetryCount.QuadPart);
+            *pu4Data = (UINT_32) u8OneCollision;
         }
-        else {
+        else if(prCmdInfo->u4InformationBufferLength >= sizeof(UINT_64)) {
             u4QueryInfoLen = sizeof(UINT_64);
 
             pu8Data = (PUINT_64) prCmdInfo->pvInformationBuffer;
-            *pu8Data = (UINT_64) (prEventStatistics->rMultipleRetryCount.QuadPart - prEventStatistics->rRetryCount.QuadPart);
+            *pu8Data = u8OneCollision;
+        }
+        else {
+            kalOidComplete(prGlueInfo, prCmdInfo->fgSetQuery, sizeof(UINT_32), WLAN_STATUS_BUFFER_TOO_SHORT);
+            return;
         }
 
         kalOidComplete(prGlueInfo,
@@ -1407,11 +1450,15 @@ nicCmdEventQueryXmitMoreCollisions(
             pu4Data = (PUINT_32) prCmdInfo->pvInformationBuffer;
             *pu4Data = (UINT_32) prEventStatistics->rMultipleRetryCount.QuadPart;
         }
-        else {
+        else if(prCmdInfo->u4InformationBufferLength >= sizeof(UINT_64)) {
             u4QueryInfoLen = sizeof(UINT_64);
 
             pu8Data = (PUINT_64) prCmdInfo->pvInformationBuffer;
             *pu8Data = (UINT_64) prEventStatistics->rMultipleRetryCount.QuadPart;
+        }
+        else {
+            kalOidComplete(prGlueInfo, prCmdInfo->fgSetQuery, sizeof(UINT_32), WLAN_STATUS_BUFFER_TOO_SHORT);
+            return;
         }
 
         kalOidComplete(prGlueInfo,
@@ -1449,11 +1496,15 @@ nicCmdEventQueryXmitMaxCollisions(
             pu4Data = (PUINT_32) prCmdInfo->pvInformationBuffer;
             *pu4Data = (UINT_32) prEventStatistics->rFailedCount.QuadPart;
         }
-        else {
+        else if(prCmdInfo->u4InformationBufferLength >= sizeof(UINT_64)) {
             u4QueryInfoLen = sizeof(UINT_64);
 
             pu8Data = (PUINT_64) prCmdInfo->pvInformationBuffer;
             *pu8Data = (UINT_64) prEventStatistics->rFailedCount.QuadPart;
+        }
+        else {
+            kalOidComplete(prGlueInfo, prCmdInfo->fgSetQuery, sizeof(UINT_32), WLAN_STATUS_BUFFER_TOO_SHORT);
+            return;
         }
 
         kalOidComplete(prGlueInfo,
@@ -1583,7 +1634,7 @@ nicCmdEventQueryMemDump (
         prGlueInfo = prAdapter->prGlueInfo;
         prEventDumpMem = (P_EVENT_DUMP_MEM_T)(pucEventBuf);
 
-        u4QueryInfoLen = sizeof(P_PARAM_CUSTOM_MEM_DUMP_STRUC_T);
+        u4QueryInfoLen = sizeof(PARAM_CUSTOM_MEM_DUMP_STRUC_T);
 
         prMemDumpInfo = (P_PARAM_CUSTOM_MEM_DUMP_STRUC_T) prCmdInfo->pvInformationBuffer;
         prMemDumpInfo->u4Address = prEventDumpMem->u4Address;

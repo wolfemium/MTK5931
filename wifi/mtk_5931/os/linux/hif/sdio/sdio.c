@@ -452,6 +452,10 @@ sdioBounceBuffer (
 {
     PUINT_8 pucBounce;
 
+    if (u4XferLen == 0) {
+        return ERR_PTR(-EINVAL);
+    }
+
     if (virt_addr_valid(pucBuf) && !object_is_on_stack(pucBuf) && u4XferLen <= u4BufSize) {
         return NULL;
     }
@@ -770,6 +774,17 @@ int mtk_sdio_resume (
 
     return 0;
 }
+
+static void
+mtk_sdio_shutdown (
+    struct device * pDev
+    )
+{
+    if (!pDev) {
+        return;
+    }
+    mtk_sdio_remove(dev_to_sdio_func(pDev));
+}
 #endif
 
 
@@ -809,6 +824,7 @@ glRegisterBus (
 
     mtk_sdio_driver.drv.suspend = mtk_sdio_suspend;
     mtk_sdio_driver.drv.resume = mtk_sdio_resume;
+    mtk_sdio_driver.drv.shutdown = mtk_sdio_shutdown;
 
     ret = (sdio_register_driver(&mtk_sdio_driver) == 0) ? WLAN_STATUS_SUCCESS : WLAN_STATUS_FAILURE;
 #endif
@@ -1162,8 +1178,8 @@ kalDevRegRead (
 #endif
 
     if (ret) {
-        kalSendAeeWarning(HIF_SDIO_ERR_TITLE_STR, HIF_SDIO_ERR_DESC_STR "sdio_readl() reports error: %x", ret);
-        DBGLOG(HAL, ERROR, ("sdio_readl() reports error: %x", ret));
+        kalSendAeeWarning(HIF_SDIO_ERR_TITLE_STR, HIF_SDIO_ERR_DESC_STR "sdio_readl() reports error: %x\n", ret);
+        DBGLOG(HAL, ERROR, ("sdio_readl() reports error: %x\n", ret));
     }
 
     return (ret) ? FALSE : TRUE;
@@ -1208,8 +1224,8 @@ kalDevRegWrite (
 #endif
 
     if (ret) {
-        kalSendAeeWarning(HIF_SDIO_ERR_TITLE_STR, HIF_SDIO_ERR_DESC_STR "sdio_writel() reports error: %x", ret);
-        DBGLOG(HAL, ERROR, ("sdio_writel() reports error: %x", ret));
+        kalSendAeeWarning(HIF_SDIO_ERR_TITLE_STR, HIF_SDIO_ERR_DESC_STR "sdio_writel() reports error: %x\n", ret);
+        DBGLOG(HAL, ERROR, ("sdio_writel() reports error: %x\n", ret));
     }
 
     return (ret) ? FALSE : TRUE;
@@ -1261,6 +1277,9 @@ kalDevPortRead (
     pucDst = pucBuf;
 
     ASSERT(u2Len <= u2ValidOutBufSize);
+    if (u2Len == 0) {
+        return TRUE;
+    }
 
 #if (MTK_WCN_HIF_SDIO == 0)
     prSdioFunc = prHifInfo->func;
@@ -1336,8 +1355,8 @@ kalDevPortRead (
 #endif
 
     if (ret) {
-        kalSendAeeWarning(HIF_SDIO_ERR_TITLE_STR, HIF_SDIO_ERR_DESC_STR "sdio_readsb() reports error: %x", ret);
-        DBGLOG(HAL, ERROR, ("sdio_readsb() reports error: %x", ret));
+        kalSendAeeWarning(HIF_SDIO_ERR_TITLE_STR, HIF_SDIO_ERR_DESC_STR "sdio_readsb() reports error: %x\n", ret);
+        DBGLOG(HAL, ERROR, ("sdio_readsb() reports error: %x\n", ret));
     }
 
     return (ret) ? FALSE : TRUE;
@@ -1389,6 +1408,9 @@ kalDevPortWrite (
     pucSrc = pucBuf;
 
     ASSERT(u2Len <= u2ValidInBufSize);
+    if (u2Len == 0) {
+        return TRUE;
+    }
 
 #if (MTK_WCN_HIF_SDIO == 0)
     prSdioFunc = prHifInfo->func;
@@ -1459,8 +1481,8 @@ kalDevPortWrite (
 #endif
 
     if (ret) {
-        kalSendAeeWarning(HIF_SDIO_ERR_TITLE_STR, HIF_SDIO_ERR_DESC_STR "sdio_writesb() reports error: %x", ret);
-        DBGLOG(HAL, ERROR, ("sdio_writesb() reports error: %x", ret));
+        kalSendAeeWarning(HIF_SDIO_ERR_TITLE_STR, HIF_SDIO_ERR_DESC_STR "sdio_writesb() reports error: %x\n", ret);
+        DBGLOG(HAL, ERROR, ("sdio_writesb() reports error: %x\n", ret));
     }
 
     return (ret) ? FALSE : TRUE;
@@ -1503,8 +1525,8 @@ kalDevWriteWithSdioCmd52 (
 #endif
 
     if (ret) {
-        kalSendAeeWarning(HIF_SDIO_ERR_TITLE_STR, HIF_SDIO_ERR_DESC_STR "sdio_writeb() reports error: %x", ret);
-        DBGLOG(HAL, ERROR, ("sdio_writeb() reports error: %x", ret));
+        kalSendAeeWarning(HIF_SDIO_ERR_TITLE_STR, HIF_SDIO_ERR_DESC_STR "sdio_writeb() reports error: %x\n", ret);
+        DBGLOG(HAL, ERROR, ("sdio_writeb() reports error: %x\n", ret));
     }
 
     return (ret) ? FALSE : TRUE;

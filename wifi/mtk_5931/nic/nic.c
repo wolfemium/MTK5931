@@ -932,18 +932,28 @@ nicEnableInterrupt (
 
     /* If need enable INT and also set LPOwn at the same time. */
     if (prAdapter->fgIsIntEnableWithLPOwnSet) {
+        UINT_32 u4RegValue = 0;
+
         prAdapter->fgIsIntEnableWithLPOwnSet = FALSE; /* NOTE(Kevin): It's better to place it
                                                        * before MCR GINT write.
                                                        */
         /* If INT was enabled, only set LPOwn */
         if (fgIsIntEnableCache) {
             HAL_MCR_WR(prAdapter, MCR_WHLPCR, WHLPCR_FW_OWN_REQ_SET);
-            prAdapter->fgIsFwOwn = TRUE;
         }
         /* If INT was not enabled, enable it and also set LPOwn now */
         else {
             HAL_MCR_WR(prAdapter, MCR_WHLPCR, WHLPCR_FW_OWN_REQ_SET |
                                               WHLPCR_INT_EN_SET);
+        }
+
+        HAL_MCR_RD(prAdapter, MCR_WHLPCR, &u4RegValue);
+        if (u4RegValue & WHLPCR_IS_DRIVER_OWN) {
+            /* Set FW own did not take effect (e.g. pending interrupt); stay driver own */
+            HAL_MCR_WR(prAdapter, MCR_WHLPCR, WHLPCR_FW_OWN_REQ_CLR);
+            prAdapter->fgIsFwOwn = FALSE;
+        }
+        else {
             prAdapter->fgIsFwOwn = TRUE;
         }
     }
@@ -1098,7 +1108,19 @@ nicProcessIST (
     for (i = 0; i < CFG_IST_LOOP_COUNT; i++) {
 
 #if CFG_SDIO_INTR_ENHANCE
-        nicSDIOReadIntStatus(prAdapter, &u4IntStatus);
+        if (prAdapter->fgPendingRxEnhance) {
+            prAdapter->fgPendingRxEnhance = FALSE;
+            u4IntStatus = 0;
+            if (prAdapter->prSDIOCtrl->rRxInfo.u.u2NumValidRx0Len) {
+                u4IntStatus |= WHISR_RX0_DONE_INT;
+            }
+            if (prAdapter->prSDIOCtrl->rRxInfo.u.u2NumValidRx1Len) {
+                u4IntStatus |= WHISR_RX1_DONE_INT;
+            }
+        }
+        else {
+            nicSDIOReadIntStatus(prAdapter, &u4IntStatus);
+        }
 #else
         HAL_MCR_RD(prAdapter, MCR_WHISR, &u4IntStatus);
 #endif /* CFG_SDIO_INTR_ENHANCE */
@@ -1674,7 +1696,9 @@ nicFreePendingTxMsduInfoByNetwork (
 
     /* free */
     if(prMsduInfoListHead) {
+        QUEUE_GET_NEXT_ENTRY((P_QUE_ENTRY_T)prMsduInfoListTail) = NULL;
         nicTxFreeMsduInfoPacket(prAdapter, prMsduInfoListHead);
+        nicTxReturnMsduInfo(prAdapter, prMsduInfoListHead);
     }
 
     return;
@@ -2343,7 +2367,8 @@ nicPmIndicateBssConnected(
         || ((eNetworkTypeIdx == NETWORK_TYPE_P2P_INDEX) && (prAdapter->fgIsP2PRegistered))
 #endif
          ) {
-        if(prBssInfo->eCurrentOPMode == OP_MODE_INFRASTRUCTURE) {
+        if(prBssInfo->eCurrentOPMode == OP_MODE_INFRASTRUCTURE &&
+           prBssInfo->prStaRecOfAP != NULL) {
             rCmdIndicatePmBssConnected.fgIsUapsdConnection  = (UINT_8)prBssInfo->prStaRecOfAP->fgIsUapsdSupported;
         }
         else {
@@ -2541,9 +2566,11 @@ nicUpdateBeaconIETemplate (
     prCmdBcnUpdate->ucUpdateMethod  = (UINT_8) eIeUpdMethod;
     prCmdBcnUpdate->ucNetTypeIndex  = (UINT_8) eNetTypeIndex;
     prCmdBcnUpdate->u2Capability    = u2Capability;
-    prCmdBcnUpdate->u2IELen         = u2IELen;
-    if(u2IELen > 0 ) {
-        kalMemCopy(prCmdBcnUpdate->aucIE, aucIe, u2IELen);
+    if (eIeUpdMethod != IE_UPD_METHOD_DELETE_ALL) {
+        prCmdBcnUpdate->u2IELen     = u2IELen;
+        if(u2IELen > 0 ) {
+            kalMemCopy(prCmdBcnUpdate->aucIE, aucIe, u2IELen);
+        }
     }
 
     // insert into prCmdQueue
@@ -3335,7 +3362,9 @@ nicFreeScanResultIE (
     u4MoveSize = prAdapter->rWlanInfo.u4ScanIEBufferUsage - u4ReserveSize - u4FreeSize;
 
     // 1. rest of buffer to move forward
-    kalMemCopy(pucPivot, pucMovePivot, u4MoveSize);
+    if (u4MoveSize > 0) {
+        memmove(pucPivot, pucMovePivot, u4MoveSize);
+    }
 
     // 1.1 modify pointers
     for(i = 0 ; i < prAdapter->rWlanInfo.u4ScanResultNum ; i++) {
@@ -3349,7 +3378,7 @@ nicFreeScanResultIE (
 
     // 1.2 reset the freed one
     prAdapter->rWlanInfo.arScanResult[u4Idx].u4IELength = 0;
-    prAdapter->rWlanInfo.apucScanResultIEs[i] = NULL;
+    prAdapter->rWlanInfo.apucScanResultIEs[u4Idx] = NULL;
 
     // 2. reduce IE buffer usage
     prAdapter->rWlanInfo.u4ScanIEBufferUsage -= u4FreeSize;
@@ -3427,10 +3456,10 @@ nicUpdateRateParams (
         break;
 
     case FIXED_RATE_6M:
-        if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_ERP) {
+        if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_ERP) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_ERP;
         }
-        else if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_OFDM) {
+        else if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_OFDM) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_OFDM;
         }
 
@@ -3442,10 +3471,10 @@ nicUpdateRateParams (
         break;
 
     case FIXED_RATE_9M:
-        if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_ERP) {
+        if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_ERP) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_ERP;
         }
-        else if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_OFDM) {
+        else if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_OFDM) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_OFDM;
         }
 
@@ -3457,10 +3486,10 @@ nicUpdateRateParams (
         break;
 
     case FIXED_RATE_12M:
-        if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_ERP) {
+        if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_ERP) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_ERP;
         }
-        else if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_OFDM) {
+        else if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_OFDM) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_OFDM;
         }
 
@@ -3472,10 +3501,10 @@ nicUpdateRateParams (
         break;
 
     case FIXED_RATE_18M:
-        if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_ERP) {
+        if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_ERP) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_ERP;
         }
-        else if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_OFDM) {
+        else if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_OFDM) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_OFDM;
         }
 
@@ -3487,10 +3516,10 @@ nicUpdateRateParams (
         break;
 
     case FIXED_RATE_24M:
-        if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_ERP) {
+        if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_ERP) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_ERP;
         }
-        else if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_OFDM) {
+        else if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_OFDM) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_OFDM;
         }
 
@@ -3502,10 +3531,10 @@ nicUpdateRateParams (
         break;
 
     case FIXED_RATE_36M:
-        if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_ERP) {
+        if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_ERP) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_ERP;
         }
-        else if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_OFDM) {
+        else if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_OFDM) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_OFDM;
         }
 
@@ -3517,10 +3546,10 @@ nicUpdateRateParams (
         break;
 
     case FIXED_RATE_48M:
-        if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_ERP) {
+        if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_ERP) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_ERP;
         }
-        else if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_OFDM) {
+        else if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_OFDM) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_OFDM;
         }
 
@@ -3532,10 +3561,10 @@ nicUpdateRateParams (
         break;
 
     case FIXED_RATE_54M:
-        if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_ERP) {
+        if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_ERP) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_ERP;
         }
-        else if((*pucDesiredPhyTypeSet) | PHY_TYPE_BIT_OFDM) {
+        else if((*pucDesiredPhyTypeSet) & PHY_TYPE_BIT_OFDM) {
             *pucDesiredPhyTypeSet = PHY_TYPE_BIT_OFDM;
         }
 

@@ -1111,8 +1111,13 @@ kalProcessRxPacket (
     struct sk_buff *skb = (struct sk_buff *)pvPacket;
 
 
+    if (pucPacketStart < skb->head ||
+        pucPacketStart + u4PacketLen > skb_end_pointer(skb)) {
+        return WLAN_STATUS_FAILURE;
+    }
+
     skb->data = (unsigned char *)pucPacketStart;
-    skb->tail = (unsigned char *) ((UINT_32) (pucPacketStart + u4PacketLen));
+    skb_set_tail_pointer(skb, (int)u4PacketLen);
     skb->len = (unsigned int)u4PacketLen;
 
 #if CFG_TCP_IP_CHKSUM_OFFLOAD
@@ -1322,13 +1327,15 @@ kalIndicateStatusAndComplete (
                     prChannel = ieee80211_get_channel(priv_to_wiphy(prGlueInfo), ieee80211_channel_to_frequency(ucChannelNum, NL80211_BAND_5GHZ));
                 }
 
-                rRoamInfo.links[0].channel = prChannel;
-                rRoamInfo.links[0].bssid = arBssid;
-                rRoamInfo.req_ie = prGlueInfo->aucReqIe;
-                rRoamInfo.req_ie_len = prGlueInfo->u4ReqIeLength;
-                rRoamInfo.resp_ie = prGlueInfo->aucRspIe;
-                rRoamInfo.resp_ie_len = prGlueInfo->u4RspIeLength;
-                cfg80211_roamed(prGlueInfo->prDevHandler, &rRoamInfo, GFP_KERNEL);
+                if (prChannel) {
+                    rRoamInfo.links[0].channel = prChannel;
+                    rRoamInfo.links[0].bssid = arBssid;
+                    rRoamInfo.req_ie = prGlueInfo->aucReqIe;
+                    rRoamInfo.req_ie_len = prGlueInfo->u4ReqIeLength;
+                    rRoamInfo.resp_ie = prGlueInfo->aucRspIe;
+                    rRoamInfo.resp_ie_len = prGlueInfo->u4RspIeLength;
+                    cfg80211_roamed(prGlueInfo->prDevHandler, &rRoamInfo, GFP_KERNEL);
+                }
             }
         }
 
@@ -1408,7 +1415,8 @@ kalIndicateStatusAndComplete (
                         PARAM_AUTH_REQUEST_PAIRWISE_ERROR) ||
                         (pAuth->arRequest[0].u4Flags ==
                         PARAM_AUTH_REQUEST_GROUP_ERROR)) {
-                    cfg80211_michael_mic_failure(prGlueInfo->prDevHandler, NULL, 
+                    cfg80211_michael_mic_failure(prGlueInfo->prDevHandler,
+                                       pAuth->arRequest[0].arBssid,
                                        (pAuth->arRequest[0].u4Flags == PARAM_AUTH_REQUEST_PAIRWISE_ERROR) ? NL80211_KEYTYPE_PAIRWISE : NL80211_KEYTYPE_GROUP,
                                        0, NULL, GFP_KERNEL);
                 }
@@ -1427,15 +1435,18 @@ kalIndicateStatusAndComplete (
                 */
                 {
                  UINT_32  i = 0;
+                 UINT_32  u4MaxCandidates = 0;
 
-                 P_PARAM_PMKID_CANDIDATE_T prPmkidCand = (P_PARAM_PMKID_CANDIDATE_T)&pPmkid->arCandidateList[0];
+                 if (u4BufLen >= sizeof(PARAM_STATUS_INDICATION_T) + OFFSET_OF(PARAM_PMKID_CANDIDATE_LIST_T, arCandidateList)) {
+                     u4MaxCandidates = (u4BufLen - sizeof(PARAM_STATUS_INDICATION_T) -
+                         OFFSET_OF(PARAM_PMKID_CANDIDATE_LIST_T, arCandidateList)) / sizeof(PARAM_PMKID_CANDIDATE_T);
+                 }
 
-                 for (i=0; i<pPmkid->u4NumCandidates; i++) {
+                 for (i = 0; i < pPmkid->u4NumCandidates && i < u4MaxCandidates; i++) {
                     cfg80211_pmksa_candidate_notify(prGlueInfo->prDevHandler, i,
                         pPmkid->arCandidateList[i].arBSSID,
                         (pPmkid->arCandidateList[i].u4Flags & 0x1) ? true : false,
                         GFP_KERNEL);
-                    prPmkidCand += sizeof(PARAM_PMKID_CANDIDATE_T);
                 }
                 }
                 break;
@@ -1571,12 +1582,18 @@ kalUpdateReAssocRspInfo (
     )
 {
     UINT_32 u4IEOffset = 6; /* cap_info, status_code & assoc_id */
-    UINT_32 u4IELength = u4FrameBodyLen - u4IEOffset;
+    UINT_32 u4IELength;
 
     ASSERT(prGlueInfo);
 
     /* reset */
     prGlueInfo->u4RspIeLength = 0;
+
+    if (u4FrameBodyLen < u4IEOffset) {
+        return;
+    }
+
+    u4IELength = u4FrameBodyLen - u4IEOffset;
 
     if(u4IELength <= CFG_CFG80211_IE_BUF_LEN) {
         prGlueInfo->u4RspIeLength = u4IELength;
@@ -1638,6 +1655,8 @@ kalSendCompleteAndAwakeQueue (
 
     GLUE_DEC_REF_CNT(prGlueInfo->i4TxPendingFrameNum);
     GLUE_DEC_REF_CNT(prGlueInfo->ai4TxPendingFrameNumPerQueue[ucNetworkType][u2QueueIdx]);
+    /* Pair with smp_mb() after netif_stop_subqueue() in wlanHardStartXmit(). */
+    smp_mb();
     prDev = prSkb->dev;
 
     ASSERT(prDev);
@@ -1645,11 +1664,11 @@ kalSendCompleteAndAwakeQueue (
     if(fgIsValidDevice == TRUE) {
 #if LINUX_VERSION_CODE > KERNEL_VERSION(2, 6, 26)
         if (netif_subqueue_stopped(prDev, prSkb) &&
-                prGlueInfo->ai4TxPendingFrameNumPerQueue[ucNetworkType][u2QueueIdx] <= CFG_TX_START_NETIF_PER_QUEUE_THRESHOLD) {
+                atomic_read((atomic_t *)&prGlueInfo->ai4TxPendingFrameNumPerQueue[ucNetworkType][u2QueueIdx]) <= CFG_TX_START_NETIF_PER_QUEUE_THRESHOLD) {
             netif_wake_subqueue(prDev, u2QueueIdx);
         }
 #else
-        if (prGlueInfo->i4TxPendingFrameNum < CFG_TX_STOP_NETIF_QUEUE_THRESHOLD) {
+        if (atomic_read((atomic_t *)&prGlueInfo->i4TxPendingFrameNum) < CFG_TX_STOP_NETIF_QUEUE_THRESHOLD) {
             netif_wake_queue(prGlueInfo->prDevHandler);
         }
 #endif
@@ -1810,7 +1829,8 @@ kalQoSFrameClassifierAndPacketInfo (
         *pfgIs1X = TRUE;
     }
 #endif
-    else if (u2EtherTypeLen <= 1500) { /* 802.3 Frame */
+    else if (u2EtherTypeLen <= 1500 &&
+             skb_headlen(prSkb) >= (ETH_SNAP_OFFSET + ETH_SNAP_LEN)) { /* 802.3 Frame */
         UINT_8 ucDSAP, ucSSAP, ucControl;
         UINT_8 aucOUI[3];
 
@@ -1886,8 +1906,8 @@ kalOidComplete (
 
     //if (prGlueInfo->u4TimeoutFlag != 1) {
     prGlueInfo->rPendStatus = rOidStatus;
-    complete(&prGlueInfo->rPendComp);
     prGlueInfo->u4OidCompleteFlag = 1;
+    complete(&prGlueInfo->rPendComp);
     //}
     /* else let it timeout on kalIoctl entry */
 }
@@ -1995,6 +2015,7 @@ kalIoctl (IN P_GLUE_INFO_T    prGlueInfo,
     prGlueInfo->rPendStatus = WLAN_STATUS_FAILURE;
     //prGlueInfo->u4TimeoutFlag = 0;
     prGlueInfo->u4OidCompleteFlag = 0;
+    reinit_completion(&prGlueInfo->rPendComp);
 
     /* <6> Check if we use the command queue */
     prIoReq->u4Flag = fgCmd;
@@ -2984,14 +3005,32 @@ kalSetTimer(
     IN UINT_32          u4Interval
     )
 {
-    ASSERT(prGlueInfo);
-    timer_delete_sync(&(prGlueInfo->tickfn));
+    unsigned long ulDelay;
 
-    prGlueInfo->tickfn.expires = jiffies + u4Interval * HZ / MSEC_PER_SEC;
-    add_timer(&(prGlueInfo->tickfn));
+    ASSERT(prGlueInfo);
+
+    ulDelay = msecs_to_jiffies(u4Interval);
+    if (ulDelay == 0) {
+        ulDelay = 1;
+    }
+
+    mod_timer(&(prGlueInfo->tickfn), jiffies + ulDelay);
 
     return TRUE; /* success */
 }
+
+BOOLEAN
+kalCancelTimerNoSync(
+    IN P_GLUE_INFO_T    prGlueInfo
+    )
+{
+    ASSERT(prGlueInfo);
+
+    clear_bit(GLUE_FLAG_TIMEOUT_BIT, &prGlueInfo->u4Flag);
+
+    return timer_delete(&(prGlueInfo->tickfn)) >= 0 ? TRUE : FALSE;
+}
+
 /*----------------------------------------------------------------------------*/
 /*!
 * \brief This routine is called to cancel

@@ -637,22 +637,25 @@ cnmMemAlloc (
         }
     }
 
+#if CFG_DBG_MGT_BUF
+    prBufInfo->u4AllocNullCount++;
+#endif
+
+    KAL_RELEASE_SPIN_LOCK(prAdapter,
+        eRamType == RAM_TYPE_MSG ? SPIN_LOCK_MSG_BUF : SPIN_LOCK_MGT_BUF);
+
 #ifdef LINUX
-    pvMemory = (PVOID)kalMemAlloc(u4Length, VIR_MEM_TYPE);
+    /* Never call sleeping vmalloc() while holding an IRQ-disabling spinlock. */
+    pvMemory = (PVOID)kmalloc(u4Length, in_atomic() ? GFP_ATOMIC : GFP_KERNEL);
 #else
     pvMemory = (PVOID)NULL;
 #endif
 
 #if CFG_DBG_MGT_BUF
-    prBufInfo->u4AllocNullCount++;
-
     if (pvMemory) {
-        prAdapter->u4MemAllocDynamicCount++;
+        GLUE_INC_REF_CNT(prAdapter->u4MemAllocDynamicCount);
     }
 #endif
-
-    KAL_RELEASE_SPIN_LOCK(prAdapter,
-        eRamType == RAM_TYPE_MSG ? SPIN_LOCK_MSG_BUF : SPIN_LOCK_MGT_BUF);
 
     return pvMemory;
 
@@ -707,15 +710,14 @@ cnmMemFree (
     }
     else {
     #ifdef LINUX
-        /* For Linux, it is supported because size is not needed */
-        kalMemFree(pvMemory, VIR_MEM_TYPE, 0);
+        kfree(pvMemory);
     #else
         /* For Windows, it is not supported because of no size argument */
         ASSERT(0);
     #endif
 
     #if CFG_DBG_MGT_BUF
-        prAdapter->u4MemFreeDynamicCount++;
+        GLUE_INC_REF_CNT(prAdapter->u4MemFreeDynamicCount);
     #endif
         return;
     }
@@ -727,8 +729,14 @@ cnmMemFree (
     prBufInfo->u4FreeCount++;
 #endif
 
-    /* Convert number of block into bit cluster */
+    /* Guard against double-free or invalid interior pointer: BITS(0, 0 - 1)
+     * would expand to 0xFFFFFFFF and mark every subsequent live block free. */
     ASSERT(prBufInfo->aucAllocatedBlockNum[u4BlockIndex] > 0);
+    if (prBufInfo->aucAllocatedBlockNum[u4BlockIndex] == 0) {
+        KAL_RELEASE_SPIN_LOCK(prAdapter,
+            eRamType == RAM_TYPE_MSG ? SPIN_LOCK_MSG_BUF : SPIN_LOCK_MGT_BUF);
+        return;
+    }
 
     rAllocatedBlocksBitmap =
         BITS(0, prBufInfo->aucAllocatedBlockNum[u4BlockIndex] - 1);

@@ -300,7 +300,7 @@
 #define HAL_WRITE_TX_PORT(_prAdapter, _ucTxPortIdx, _u4Len, _pucBuf, _u4ValidBufSize) \
     { \
     ASSERT(_ucTxPortIdx < 2); \
-    if((_u4ValidBufSize - _u4Len) >= sizeof(UINT_32)) { \
+    if((_u4ValidBufSize) >= ALIGN_4(_u4Len) + sizeof(UINT_32)) { \
         /* fill with single dword of zero as TX-aggregation termination */ \
         *(PUINT_32) (&((_pucBuf)[ALIGN_4(_u4Len)])) = 0; \
     } \

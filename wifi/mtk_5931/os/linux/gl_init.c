@@ -837,9 +837,10 @@ static const UINT_32 mtk_cipher_suites[] = {
     WLAN_CIPHER_SUITE_WEP104,
     WLAN_CIPHER_SUITE_TKIP,
     WLAN_CIPHER_SUITE_CCMP,
-    
+#if CFG_SUPPORT_802_11W
     /* keep last -- depends on hw flags! */
     WLAN_CIPHER_SUITE_AES_CMAC
+#endif
 };
 
 static struct cfg80211_ops mtk_wlan_ops = {
@@ -910,7 +911,9 @@ unsigned int _cfg80211_classify8021d(struct sk_buff *skb)
     }
     switch (skb->protocol) {
         case htons(ETH_P_IP):
-            dscp = ip_hdr(skb)->tos & 0xfc;
+            if (skb_headlen(skb) >= skb_network_offset(skb) + sizeof(struct iphdr)) {
+                dscp = ip_hdr(skb)->tos & 0xfc;
+            }
             break;
     }
     return dscp >> 5;
@@ -965,7 +968,7 @@ glLoadNvram (
         prGlueInfo->fgNvramAvailable = TRUE;
 
         // load MAC Address
-        for (i = 0 ; i < sizeof(PARAM_MAC_ADDR_LEN) ; i += sizeof(UINT_16)) {
+        for (i = 0 ; i < PARAM_MAC_ADDR_LEN ; i += sizeof(UINT_16)) {
             kalCfgDataRead16(prGlueInfo,
                     OFFSET_OF(WIFI_CFG_PARAM_STRUCT, aucMacAddress) + i,
                     (PUINT_16) (((PUINT_8)prRegInfo->aucMacAddr) + i));
@@ -1367,6 +1370,12 @@ wlanGetDevIdx (
 static struct delayed_work workq;
 static struct net_device *gPrDev;
 
+BOOLEAN
+wlanIsNetDevOwned (struct net_device *prDev)
+{
+    return (prDev != NULL && prDev == gPrDev) ? TRUE : FALSE;
+}
+
 static void
 wlanSetMulticastList (struct net_device *prDev)
 {
@@ -1457,14 +1466,20 @@ wlanSetMulticastListWorkQueue (struct work_struct *work) {
         }
 
         prMCAddrList = kalMemAlloc(MAX_NUM_GROUP_ADDR * ETH_ALEN, VIR_MEM_TYPE);
+        if (!prMCAddrList) {
+            up(&g_halt_sem);
+            return;
+        }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 35)
+        netif_addr_lock_bh(prDev);
         netdev_for_each_mc_addr(ha, prDev) {
             if(i < MAX_NUM_GROUP_ADDR) {
                 memcpy((prMCAddrList + i * ETH_ALEN), ha->addr, ETH_ALEN);
                 i++;
             }
         }
+        netif_addr_unlock_bh(prDev);
 #else
         for (i = 0, prMcList = prDev->mc_list;
              (prMcList) && (i < prDev->mc_count) && (i < MAX_NUM_GROUP_ADDR);
@@ -1598,23 +1613,38 @@ wlanHardStartXmit(
 
 #if LINUX_VERSION_CODE > KERNEL_VERSION(2, 6, 26)
         u2QueueIdx = skb_get_queue_mapping(prSkb);
-        ASSERT(u2QueueIdx < CFG_MAX_TXQ_NUM);
+        if (u2QueueIdx >= CFG_MAX_TXQ_NUM) {
+            u2QueueIdx = 0;
+        }
 #endif
 
-    	GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_TX_QUE);
-    	QUEUE_INSERT_TAIL(prTxQueue, prQueueEntry);
-        GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_TX_QUE);
-
-    	GLUE_INC_REF_CNT(prGlueInfo->i4TxPendingFrameNum);
+        /* Increment counters before making the skb visible to tx_thread so
+         * kalSendCompleteAndAwakeQueue() cannot decrement below zero. */
+        GLUE_INC_REF_CNT(prGlueInfo->i4TxPendingFrameNum);
         GLUE_INC_REF_CNT(prGlueInfo->ai4TxPendingFrameNumPerQueue[NETWORK_TYPE_AIS_INDEX][u2QueueIdx]);
 
+        GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_TX_QUE);
+        QUEUE_INSERT_TAIL(prTxQueue, prQueueEntry);
+        GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_TX_QUE);
+
 #if LINUX_VERSION_CODE > KERNEL_VERSION(2, 6, 26)
-        if (prGlueInfo->ai4TxPendingFrameNumPerQueue[NETWORK_TYPE_AIS_INDEX][u2QueueIdx] >= CFG_TX_STOP_NETIF_PER_QUEUE_THRESHOLD) {
+        if (atomic_read((atomic_t *)&prGlueInfo->ai4TxPendingFrameNumPerQueue[NETWORK_TYPE_AIS_INDEX][u2QueueIdx]) >= CFG_TX_STOP_NETIF_PER_QUEUE_THRESHOLD) {
             netif_stop_subqueue(prDev, u2QueueIdx);
+            /* Pair with smp_mb() in kalSendCompleteAndAwakeQueue(): if tx_thread
+             * drained the queue before netif_stop_subqueue() became visible, wake
+             * it here so the subqueue cannot stay stopped with zero pending frames. */
+            smp_mb();
+            if (atomic_read((atomic_t *)&prGlueInfo->ai4TxPendingFrameNumPerQueue[NETWORK_TYPE_AIS_INDEX][u2QueueIdx]) <= CFG_TX_START_NETIF_PER_QUEUE_THRESHOLD) {
+                netif_wake_subqueue(prDev, u2QueueIdx);
+            }
         }
 #else
-        if (prGlueInfo->i4TxPendingFrameNum >= CFG_TX_STOP_NETIF_QUEUE_THRESHOLD) {
+        if (atomic_read((atomic_t *)&prGlueInfo->i4TxPendingFrameNum) >= CFG_TX_STOP_NETIF_QUEUE_THRESHOLD) {
             netif_stop_queue(prDev);
+            smp_mb();
+            if (atomic_read((atomic_t *)&prGlueInfo->i4TxPendingFrameNum) < CFG_TX_STOP_NETIF_QUEUE_THRESHOLD) {
+                netif_wake_queue(prDev);
+            }
         }
 #endif
     } else {
@@ -2758,7 +2788,8 @@ bailout:
         }
         if (fgAdapterStarted)
             wlanAdapterStop(prAdapter);
-        sdio_set_drvdata(prGlueInfo->rHifInfo.func, NULL);
+        if (prGlueInfo->rHifInfo.func)
+            sdio_set_drvdata(prGlueInfo->rHifInfo.func, NULL);
         gPrDev = NULL;
         wlanNetDestroy(prWdev);
     }
@@ -2849,22 +2880,23 @@ wlanRemove(
     }
 #endif
 
+    //4 <0.5> Unregister inetaddr notifier and netdev/wiphy before stopping adapter
+    wlanUnregisterNotifier();
+
     //4 <1> Stopping handling interrupt and free IRQ
     glBusFreeIrq(prDev, *((P_GLUE_INFO_T *) netdev_priv(prDev)));
 
     kalMemSet(&(prGlueInfo->prAdapter->rWlanInfo), 0, sizeof(WLAN_INFO_T));
 
-    flush_delayed_work(&workq);
-
     down(&g_halt_sem);
     g_u4HaltFlag = 1;
 
     //4 <2> Mark HALT, notify main thread to stop, and clean up queued requests
-    prGlueInfo->u4Flag |= GLUE_FLAG_HALT;
+    set_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->u4Flag);
     /* wake up main thread */
     wake_up_interruptible(&prGlueInfo->waitq);
-    /* wait main thread stops */
-    wait_for_completion_interruptible(&prGlueInfo->rHaltComp);
+    /* wait main thread stops (uninterruptible so we never free underneath tx_thread) */
+    wait_for_completion(&prGlueInfo->rHaltComp);
 
     DBGLOG(INIT, INFO, ("mtk_sdiod stopped\n"));
 
@@ -2894,14 +2926,14 @@ wlanRemove(
 
     up(&g_halt_sem);
 
-    //4 <6> Unregister the card
+    //4 <6> Unregister the card, then cancel any multicast work queued before unregister
     wlanNetUnregister(prDev->ieee80211_ptr);
+    cancel_delayed_work_sync(&workq);
+    gPrDev = NULL;
 
     //4 <7> Destroy the device
     wlanNetDestroy(prDev->ieee80211_ptr);
     prDev = NULL;
-
-    wlanUnregisterNotifier();
     return;
 } /* end of wlanRemove() */
 

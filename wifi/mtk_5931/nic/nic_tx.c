@@ -844,23 +844,35 @@ nicTxMsduInfoList (
         case TC3_INDEX:
         case TC5_INDEX: // Broadcast/multicast data packets
             QUEUE_GET_NEXT_ENTRY((P_QUE_ENTRY_T)prMsduInfo) = NULL;
-            QUEUE_INSERT_TAIL(&qDataPort0, (P_QUE_ENTRY_T)prMsduInfo);
             status = nicTxAcquireResource(prAdapter, prMsduInfo->ucTC);
-            ASSERT(status == WLAN_STATUS_SUCCESS)
-
+            if (status == WLAN_STATUS_SUCCESS) {
+                QUEUE_INSERT_TAIL(&qDataPort0, (P_QUE_ENTRY_T)prMsduInfo);
+            }
+            else {
+                ASSERT(0);
+                nicTxFreeMsduInfoPacket(prAdapter, prMsduInfo);
+                nicTxReturnMsduInfo(prAdapter, prMsduInfo);
+            }
             break;
 
         case TC4_INDEX: // Command or 802.1x packets
             QUEUE_GET_NEXT_ENTRY((P_QUE_ENTRY_T)prMsduInfo) = NULL;
-            QUEUE_INSERT_TAIL(&qDataPort1, (P_QUE_ENTRY_T)prMsduInfo);
-
             status = nicTxAcquireResource(prAdapter, prMsduInfo->ucTC);
-            ASSERT(status == WLAN_STATUS_SUCCESS)
-
+            if (status == WLAN_STATUS_SUCCESS) {
+                QUEUE_INSERT_TAIL(&qDataPort1, (P_QUE_ENTRY_T)prMsduInfo);
+            }
+            else {
+                ASSERT(0);
+                nicTxFreeMsduInfoPacket(prAdapter, prMsduInfo);
+                nicTxReturnMsduInfo(prAdapter, prMsduInfo);
+            }
             break;
 
         default:
+            QUEUE_GET_NEXT_ENTRY((P_QUE_ENTRY_T)prMsduInfo) = NULL;
             ASSERT(0);
+            nicTxFreeMsduInfoPacket(prAdapter, prMsduInfo);
+            nicTxReturnMsduInfo(prAdapter, prMsduInfo);
             break;
         }
 
@@ -1021,27 +1033,47 @@ nicTxMsduQueue (
             }
 
 #if CFG_SDIO_TX_AGG
-            // attach to coalescing buffer
-            kalMemCopy(pucOutputBuf + u4TotalLength, &rHwTxHeader, u4TxHdrSize);
-            u4TotalLength += u4TxHdrSize;
+            {
+                UINT_32 u4FrameNeed = u4TxHdrSize + ALIGN_4(prMsduInfo->u2FrameLength);
 
-            if (prMsduInfo->eSrc == TX_PACKET_OS
-                    || prMsduInfo->eSrc == TX_PACKET_FORWARDING) {
-                kalCopyFrame(prAdapter->prGlueInfo,
-                        prNativePacket,
-                        pucOutputBuf + u4TotalLength);
-            }
-            else if(prMsduInfo->eSrc == TX_PACKET_MGMT) {
-                kalMemCopy(pucOutputBuf + u4TotalLength,
-                        prNativePacket,
-                        prMsduInfo->u2FrameLength);
-            }
-            else {
-                ASSERT(0);
-            }
+                if (u4TotalLength > 0 &&
+                    (u4TotalLength + u4FrameNeed + sizeof(UINT_32)) > u4ValidBufSize) {
+                    HAL_WRITE_TX_PORT(prAdapter,
+                            ucPortIdx,
+                            u4TotalLength,
+                            (PUINT_8)pucOutputBuf,
+                            u4ValidBufSize);
+                    u4TotalLength = 0;
+                }
 
-            u4TotalLength += ALIGN_4(prMsduInfo->u2FrameLength);
+                if ((u4FrameNeed + sizeof(UINT_32)) > u4ValidBufSize) {
+                    DBGLOG(TX, ERROR, ("TX frame too large for coalescing buf: %u > %u\n",
+                            u4FrameNeed, u4ValidBufSize));
+                    ASSERT(0);
+                }
+                else {
+                    // attach to coalescing buffer
+                    kalMemCopy(pucOutputBuf + u4TotalLength, &rHwTxHeader, u4TxHdrSize);
+                    u4TotalLength += u4TxHdrSize;
 
+                    if (prMsduInfo->eSrc == TX_PACKET_OS
+                            || prMsduInfo->eSrc == TX_PACKET_FORWARDING) {
+                        kalCopyFrame(prAdapter->prGlueInfo,
+                                prNativePacket,
+                                pucOutputBuf + u4TotalLength);
+                    }
+                    else if(prMsduInfo->eSrc == TX_PACKET_MGMT) {
+                        kalMemCopy(pucOutputBuf + u4TotalLength,
+                                prNativePacket,
+                                prMsduInfo->u2FrameLength);
+                    }
+                    else {
+                        ASSERT(0);
+                    }
+
+                    u4TotalLength += ALIGN_4(prMsduInfo->u2FrameLength);
+                }
+            }
 #else
             kalMemCopy(pucOutputBuf, &rHwTxHeader, u4TxHdrSize);
 
@@ -1106,23 +1138,25 @@ nicTxMsduQueue (
         }
 
 #if CFG_SDIO_TX_AGG
-        ASSERT(u4TotalLength <= u4ValidBufSize);
+        if (u4TotalLength > 0) {
+            ASSERT(u4TotalLength <= u4ValidBufSize);
 
     #if CFG_DBG_GPIO_PINS
-        {
-            /* Start port write */
-            mtk_wcn_stp_debug_gpio_assert(IDX_TX_PORT_WRITE, DBG_TIE_LOW);
-            kalUdelay(1);
-            mtk_wcn_stp_debug_gpio_assert(IDX_TX_PORT_WRITE, DBG_TIE_HIGH);
-        }
+            {
+                /* Start port write */
+                mtk_wcn_stp_debug_gpio_assert(IDX_TX_PORT_WRITE, DBG_TIE_LOW);
+                kalUdelay(1);
+                mtk_wcn_stp_debug_gpio_assert(IDX_TX_PORT_WRITE, DBG_TIE_HIGH);
+            }
     #endif
 
-        // send coalescing buffer
-        HAL_WRITE_TX_PORT(prAdapter,
-                ucPortIdx,
-                u4TotalLength,
-                (PUINT_8)pucOutputBuf,
-                u4ValidBufSize);
+            // send coalescing buffer
+            HAL_WRITE_TX_PORT(prAdapter,
+                    ucPortIdx,
+                    u4TotalLength,
+                    (PUINT_8)pucOutputBuf,
+                    u4ValidBufSize);
+        }
 #endif
 
         // return
@@ -1229,10 +1263,11 @@ nicTxCmd (
         // <2> Compose HIF_TX_HEADER
         kalMemZero(&rHwTxHeader, sizeof(rHwTxHeader));
 
-        u2OverallBufferLength = ((prMsduInfo->u2FrameLength + TX_HDR_SIZE) &
+        u2OverallBufferLength = TFCB_FRAME_PAD_TO_DW((prMsduInfo->u2FrameLength + TX_HDR_SIZE) &
                                   (UINT_16)HIF_TX_HDR_TX_BYTE_COUNT_MASK);
 
-        rHwTxHeader.u2TxByteCount_UserPriority = u2OverallBufferLength;
+        rHwTxHeader.u2TxByteCount_UserPriority = ((prMsduInfo->u2FrameLength + TX_HDR_SIZE) &
+                                  (UINT_16)HIF_TX_HDR_TX_BYTE_COUNT_MASK);
         rHwTxHeader.u2TxByteCount_UserPriority |=
                 ((UINT_16)prMsduInfo->ucUserPriority << HIF_TX_HDR_USER_PRIORITY_OFFSET);
 
@@ -1653,15 +1688,15 @@ nicTxAdjustTcq (
     prTxCtrl = &prAdapter->rTxCtrl;
     ASSERT(prTxCtrl);
 
-    qmAdjustTcQuotas(prAdapter, &rTcqAdjust, &prTxCtrl->rTc);
     KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_TX_RESOURCE);
+    qmAdjustTcQuotas(prAdapter, &rTcqAdjust, &prTxCtrl->rTc);
 
     for (u4Num = 0 ; u4Num < TC_NUM ; u4Num++) {
-        prTxCtrl->rTc.aucFreeBufferCount[u4Num] += rTcqAdjust.acVariation[u4Num];
-        prTxCtrl->rTc.aucMaxNumOfBuffer[u4Num] += rTcqAdjust.acVariation[u4Num];
+        INT_32 i4Free = (INT_32)prTxCtrl->rTc.aucFreeBufferCount[u4Num] + (INT_32)rTcqAdjust.acVariation[u4Num];
+        INT_32 i4Max = (INT_32)prTxCtrl->rTc.aucMaxNumOfBuffer[u4Num] + (INT_32)rTcqAdjust.acVariation[u4Num];
 
-        ASSERT(prTxCtrl->rTc.aucFreeBufferCount[u4Num] >= 0);
-        ASSERT(prTxCtrl->rTc.aucMaxNumOfBuffer[u4Num] >= 0);
+        prTxCtrl->rTc.aucFreeBufferCount[u4Num] = (UINT_8)(i4Free > 0 ? i4Free : 0);
+        prTxCtrl->rTc.aucMaxNumOfBuffer[u4Num] = (UINT_8)(i4Max > 0 ? i4Max : 0);
     }
 
     KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_TX_RESOURCE);
@@ -1940,6 +1975,10 @@ nicTxEnqueueMsdu (
                 else {
                     /* Cmd free count is larger than expected, but allocation fail. */
                     ASSERT(0);
+
+                    if (prMsduInfoHead->pfTxDoneHandler != NULL) {
+                        prMsduInfoHead->pfTxDoneHandler(prAdapter, prMsduInfoHead, TX_RESULT_DROPPED_IN_DRIVER);
+                    }
 
                     u4Status = WLAN_STATUS_FAILURE;
                     cnmMgtPktFree(prAdapter, prMsduInfoHead);

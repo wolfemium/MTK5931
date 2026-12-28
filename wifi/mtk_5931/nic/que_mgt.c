@@ -2472,8 +2472,8 @@ qmReassignTcResource(
                         continue;
                     }
 
-                    if (ai4PerTcResourceDemand[i]){
-                        if (ai4PerTcResourceDemand[i] - u4Share){
+                    if (ai4PerTcResourceDemand[i] > 0){
+                        if (ai4PerTcResourceDemand[i] >= (INT_32)u4Share){
                             prQM->au4CurrentTcResource[i] += u4Share;
                             u4ResidualResource -= u4Share;
                             ai4PerTcResourceDemand[i] -= u4Share;
@@ -2639,6 +2639,11 @@ qmHandleRxPackets(
 
             pucEthDestAddr = prCurrSwRfb->pvHeader;
             ucNetTypeIdx = HIF_RX_HDR_GET_NETWORK_IDX(prHifRxHdr);
+            if (ucNetTypeIdx >= NETWORK_TYPE_INDEX_NUM) {
+                prCurrSwRfb->eDst = RX_PKT_DESTINATION_NULL;
+                QUEUE_INSERT_TAIL(&rReturnedQue, (P_QUE_ENTRY_T)prCurrSwRfb);
+                continue;
+            }
 
             prBssInfo = &(prAdapter->rWifiVar.arBssInfo[ucNetTypeIdx]);
             //DBGLOG_MEM8(QM, TRACE,prCurrSwRfb->pvHeader, 16);
@@ -2798,6 +2803,11 @@ qmProcessPktWithReordering(
 #endif
 
     /* Check whether the BA agreement exists */
+    if (prSwRfb->ucTid >= CFG_RX_MAX_BA_TID_NUM) {
+        prSwRfb->eDst = RX_PKT_DESTINATION_NULL;
+        QUEUE_INSERT_TAIL(prReturnedQue,(P_QUE_ENTRY_T)prSwRfb);
+        return;
+    }
     prReorderQueParm = ((prStaRec->aprRxReorderParamRefTbl)[prSwRfb->ucTid]);
     if(!prReorderQueParm){
         /* TODO: (Tehuang) Handle the Host-FW sync issue.*/
@@ -2955,6 +2965,9 @@ qmProcessBarFrame(
 #endif
 
     /* Check whether the BA agreement exists */
+    if (prSwRfb->ucTid >= CFG_RX_MAX_BA_TID_NUM) {
+        return;
+    }
     prReorderQueParm = ((prStaRec->aprRxReorderParamRefTbl)[prSwRfb->ucTid]);
     if(!prReorderQueParm){
         /* TODO: (Tehuang) Handle the Host-FW sync issue.*/
@@ -3430,9 +3443,9 @@ qmAddRxBaEntry(
 
     ASSERT(ucStaRecIdx < CFG_NUM_OF_STA_RECORD);
 
-    if(ucStaRecIdx >= CFG_NUM_OF_STA_RECORD){
-        /* Invalid STA_REC index, discard the event packet */
-        DBGLOG(QM, WARN, ("QM: (WARNING) RX ADDBA Event for a invalid ucStaRecIdx = %d\n", ucStaRecIdx));
+    if(ucStaRecIdx >= CFG_NUM_OF_STA_RECORD || ucTid >= CFG_RX_MAX_BA_TID_NUM){
+        /* Invalid STA_REC index or TID, discard the event packet */
+        DBGLOG(QM, WARN, ("QM: (WARNING) RX ADDBA Event for invalid STA=%d TID=%d\n", ucStaRecIdx, ucTid));
         return FALSE;
     }
 
@@ -3510,6 +3523,9 @@ qmDelRxBaEntry(
     P_QUE_MGT_T prQM = &prAdapter->rQM;
 
     ASSERT(ucStaRecIdx < CFG_NUM_OF_STA_RECORD);
+    if (ucStaRecIdx >= CFG_NUM_OF_STA_RECORD || ucTid >= CFG_RX_MAX_BA_TID_NUM) {
+        return;
+    }
 
     prStaRec = &prAdapter->arStaRec[ucStaRecIdx];
     ASSERT(prStaRec);
@@ -3761,7 +3777,8 @@ mqmProcessAssocRsp (
         IE_FOR_EACH(pucIE, u2IELength, u2Offset) {
             switch (IE_ID(pucIE)) {
             case ELEM_ID_WMM:
-                    if((WMM_IE_OUI_TYPE(pucIE) == VENDOR_OUI_TYPE_WMM) &&
+                    if((IE_LEN(pucIE) >= 6) &&
+                        (WMM_IE_OUI_TYPE(pucIE) == VENDOR_OUI_TYPE_WMM) &&
                         (!kalMemCmp(WMM_IE_OUI(pucIE),aucWfaOui,3))){
 
                             switch(WMM_IE_OUI_SUBTYPE(pucIE)){
@@ -4536,6 +4553,9 @@ qmHandleEventBssAbsencePresence(
     BOOLEAN fgIsNetAbsentOld;
 
     prEventBssStatus = (P_EVENT_BSS_ABSENCE_PRESENCE_T)prEvent;
+    if (prEventBssStatus->ucNetTypeIdx >= NETWORK_TYPE_INDEX_NUM) {
+        return;
+    }
     prBssInfo = &(prAdapter->rWifiVar.arBssInfo[prEventBssStatus->ucNetTypeIdx]);
     fgIsNetAbsentOld = prBssInfo->fgIsNetAbsent;
     prBssInfo->fgIsNetAbsent = prEventBssStatus->fgIsAbsent;

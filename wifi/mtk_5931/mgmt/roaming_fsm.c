@@ -368,6 +368,7 @@ roamingFsmRunEventStart (
 
     eNextState = ROAMING_STATE_DECISION;
     if (eNextState != prRoamingFsmInfo->eCurrentState) {
+          kalMemZero(&rParam, sizeof(rParam));
     	  rParam.u2Event = ROAMING_EVENT_START;
     	  roamingFsmSendCmd(prAdapter, (P_ROAMING_PARAM_T) &rParam);
 
@@ -462,6 +463,7 @@ roamingFsmRunEventRoam (
     eNextState = ROAMING_STATE_ROAM;
     /* DISCOVERY -> ROAM */
     if (eNextState != prRoamingFsmInfo->eCurrentState) {
+          kalMemZero(&rParam, sizeof(rParam));
     	  rParam.u2Event = ROAMING_EVENT_ROAM;
     	  roamingFsmSendCmd(prAdapter, (P_ROAMING_PARAM_T) &rParam);
 
@@ -545,6 +547,7 @@ roamingFsmRunEventAbort (
     eNextState = ROAMING_STATE_IDLE;
     /* IDLE, DECISION, DISCOVERY, ROAM -> IDLE */
     if (eNextState != prRoamingFsmInfo->eCurrentState) {
+          kalMemZero(&rParam, sizeof(rParam));
     	  rParam.u2Event = ROAMING_EVENT_ABORT;
     	  roamingFsmSendCmd(prAdapter, (P_ROAMING_PARAM_T) &rParam);
 

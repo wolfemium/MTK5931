@@ -1078,6 +1078,13 @@ nicRxFillRFB (
     //DBGLOG(RX, TRACE, ("u4HeaderOffset = %d, u4MacHeaderLen = %d\n",
     //    u4HeaderOffset, u4MacHeaderLen));
 
+    if (u4PktLen < (HIF_RX_HDR_SIZE + u4HeaderOffset)) {
+        prSwRfb->u2HeaderLen = 0;
+        prSwRfb->pvHeader = (PUINT_8)prHifRxHdr;
+        prSwRfb->u2PacketLen = 0;
+        return;
+    }
+
     prSwRfb->u2HeaderLen = (UINT_16)u4MacHeaderLen;
     prSwRfb->pvHeader = (PUINT_8)prHifRxHdr + HIF_RX_HDR_SIZE + u4HeaderOffset;
     prSwRfb->u2PacketLen = (UINT_16)(u4PktLen - (HIF_RX_HDR_SIZE + u4HeaderOffset));
@@ -1351,7 +1358,16 @@ nicRxProcessForwardPkt (
 
         prMsduInfo->eSrc = TX_PACKET_FORWARDING;
         // pack into MSDU_INFO_T
-        nicTxFillMsduInfo(prAdapter, prMsduInfo, (P_NATIVE_PACKET)(prSwRfb->pvPacket));
+        if (!nicTxFillMsduInfo(prAdapter, prMsduInfo, (P_NATIVE_PACKET)(prSwRfb->pvPacket))) {
+            PVOID pvPkt = prSwRfb->pvPacket;
+            prSwRfb->pvPacket = NULL;
+            nicRxReturnRFB(prAdapter, prSwRfb);
+            wlanReturnPacket(prAdapter, pvPkt);
+            KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_TX_MSDU_INFO_LIST);
+            QUEUE_INSERT_TAIL(&prTxCtrl->rFreeMsduInfoList, (P_QUE_ENTRY_T)prMsduInfo);
+            KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_TX_MSDU_INFO_LIST);
+            return;
+        }
         // Overwrite the ucNetworkType
         prMsduInfo->ucNetworkType = HIF_RX_HDR_GET_NETWORK_IDX(prSwRfb->prHifRxHdr);
 
@@ -1376,7 +1392,12 @@ nicRxProcessForwardPkt (
             kalSetEvent(prAdapter->prGlueInfo);
         }
     }
-    else { // no TX resource
+    else { // no TX resource or kalProcessRxPacket failed
+        if (prMsduInfo) {
+            KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_TX_MSDU_INFO_LIST);
+            QUEUE_INSERT_TAIL(&prTxCtrl->rFreeMsduInfoList, (P_QUE_ENTRY_T)prMsduInfo);
+            KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_TX_MSDU_INFO_LIST);
+        }
         nicRxReturnRFB(prAdapter, prSwRfb);
     }
 
@@ -1430,19 +1451,25 @@ nicRxProcessGOBroadcastPkt (
         KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_RX_QUE);
 
         if(prSwRfbDuplicated){
-            kalMemCopy(prSwRfbDuplicated->pucRecvBuff,
-                    prSwRfb->pucRecvBuff,
-                    ALIGN_4(prHifRxHdr->u2PacketLen + HIF_RX_HW_APPENDED_LEN));
+            UINT_32 u4CopyLen = ALIGN_4(prHifRxHdr->u2PacketLen + HIF_RX_HW_APPENDED_LEN);
+            if (u4CopyLen > CFG_RX_MAX_PKT_SIZE) {
+                nicRxReturnRFB(prAdapter, prSwRfbDuplicated);
+            }
+            else {
+                kalMemCopy(prSwRfbDuplicated->pucRecvBuff,
+                        prSwRfb->pucRecvBuff,
+                        u4CopyLen);
 
-            prSwRfbDuplicated->ucPacketType = HIF_RX_PKT_TYPE_DATA;
-            prSwRfbDuplicated->ucStaRecIdx = (UINT_8)(prHifRxHdr->ucStaRecIdx);
-            nicRxFillRFB(prAdapter, prSwRfbDuplicated);
+                prSwRfbDuplicated->ucPacketType = HIF_RX_PKT_TYPE_DATA;
+                prSwRfbDuplicated->ucStaRecIdx = (UINT_8)(prHifRxHdr->ucStaRecIdx);
+                nicRxFillRFB(prAdapter, prSwRfbDuplicated);
 
-            /* 2. Modify eDst */
-            prSwRfbDuplicated->eDst = RX_PKT_DESTINATION_FORWARD;
+                /* 2. Modify eDst */
+                prSwRfbDuplicated->eDst = RX_PKT_DESTINATION_FORWARD;
 
-            /* 4. Forward */
-            nicRxProcessForwardPkt(prAdapter, prSwRfbDuplicated);
+                /* 4. Forward */
+                nicRxProcessForwardPkt(prAdapter, prSwRfbDuplicated);
+            }
         }
     }
     else {
@@ -1489,6 +1516,11 @@ nicRxProcessDataPacket (
     prRxCtrl = &prAdapter->rRxCtrl;
 
     nicRxFillRFB(prAdapter, prSwRfb);
+    if (prSwRfb->u2PacketLen == 0) {
+        nicRxReturnRFB(prAdapter, prSwRfb);
+        RX_INC_CNT(prRxCtrl, RX_DROP_TOTAL_COUNT);
+        return;
+    }
 
 #if 1 /* Check 1x Pkt */
     if (prSwRfb->u2PacketLen > 14) {
@@ -1513,7 +1545,7 @@ nicRxProcessDataPacket (
 #endif
 
 #if CFG_TCP_IP_CHKSUM_OFFLOAD || CFG_TCP_IP_CHKSUM_OFFLOAD_NDIS_60
-    {
+    if (ALIGN_4(prHifRxHdr->u2PacketLen) + sizeof(UINT_32) <= CFG_RX_MAX_PKT_SIZE) {
         UINT_32 u4TcpUdpIpCksStatus;
 
         u4TcpUdpIpCksStatus = *((PUINT_32)((UINT_32)prHifRxHdr +
@@ -1630,6 +1662,10 @@ nicRxProcessEventPacket (
             else if(prCmdResult->ucStatus == 2) { // unknown CMD
                 if(prCmdInfo->fgIsOid == TRUE)
                     kalOidComplete(prAdapter->prGlueInfo, prCmdInfo->fgSetQuery, 0, WLAN_STATUS_NOT_SUPPORTED);
+            }
+            else {
+                if(prCmdInfo->fgIsOid == TRUE)
+                    kalOidComplete(prAdapter->prGlueInfo, prCmdInfo->fgSetQuery, 0, WLAN_STATUS_FAILURE);
             }
 
             // return prCmdInfo
@@ -1842,19 +1878,29 @@ nicRxProcessEventPacket (
             P_PARAM_AUTH_EVENT_T           prAuthEvent;
             PUINT_8                        cp;
             UINT_32                        u4LenOfUsedBuffer;
+            UINT_32                        u4MaxPayload =
+                sizeof(prAdapter->aucIndicationEventBuffer) - OFFSET_OF(PARAM_AUTH_EVENT_T, arRequest);
+
+            if (prEvent->u2PacketLen < 8) {
+                break;
+            }
+
+            u4LenOfUsedBuffer = (UINT_32)(prEvent->u2PacketLen - 8);
+            if (u4LenOfUsedBuffer > u4MaxPayload) {
+                DBGLOG(RX, WARN, ("PMKID event too large: %u > %u\n", u4LenOfUsedBuffer, u4MaxPayload));
+                break;
+            }
 
             prAuthEvent = (P_PARAM_AUTH_EVENT_T)prAdapter->aucIndicationEventBuffer;
 
             prAuthEvent->rStatus.eStatusType = ENUM_STATUS_TYPE_CANDIDATE_LIST;
-
-            u4LenOfUsedBuffer = (UINT_32)(prEvent->u2PacketLen - 8);
 
             prAuthEvent->arRequest[0].u4Length = u4LenOfUsedBuffer;
 
             cp = (PUINT_8)&prAuthEvent->arRequest[0];
 
             /* Status type: PMKID Candidatelist Event */
-            kalMemCopy(cp, (P_EVENT_PMKID_CANDIDATE_LIST_T)(prEvent->aucBuffer), prEvent->u2PacketLen - 8);
+            kalMemCopy(cp, (P_EVENT_PMKID_CANDIDATE_LIST_T)(prEvent->aucBuffer), u4LenOfUsedBuffer);
 
             kalIndicateStatusAndComplete(prAdapter->prGlueInfo,
                 WLAN_STATUS_MEDIA_SPECIFIC_INDICATION,
@@ -2363,6 +2409,7 @@ nicRxProcessRFBs (
 
                 case HIF_RX_PKT_TYPE_TX_LOOPBACK:
                     DBGLOG(RX, ERROR, ("ucPacketType = %d\n", prSwRfb->ucPacketType));
+                    nicRxReturnRFB(prAdapter, prSwRfb);
                     break;
 
                 case HIF_RX_PKT_TYPE_MANAGEMENT:
@@ -2373,6 +2420,7 @@ nicRxProcessRFBs (
                     RX_INC_CNT(prRxCtrl, RX_TYPE_ERR_DROP_COUNT);
                     RX_INC_CNT(prRxCtrl, RX_DROP_TOTAL_COUNT);
                     DBGLOG(RX, ERROR, ("ucPacketType = %d\n", prSwRfb->ucPacketType));
+                    nicRxReturnRFB(prAdapter, prSwRfb);
                     break;
             }
         }
@@ -2788,12 +2836,13 @@ nicRxSDIOAggReceiveRFBs (
 #endif
 
     do {
+        BOOLEAN fgNeedYield = FALSE;
 #if CFG_SDIO_RX_ENHANCE
         /* to limit maximum loop for RX */
-        u4MaxLoopCount--;
         if (u4MaxLoopCount == 0) {
             break;
         }
+        u4MaxLoopCount--;
 #endif
 
         if(prEnhDataStr->rRxInfo.u.u2NumValidRx0Len == 0 &&
@@ -2808,8 +2857,13 @@ nicRxSDIOAggReceiveRFBs (
             // if this assertion happened, it is most likely a F/W bug
             ASSERT(u2RxPktNum <= 16);
 
-            if (u2RxPktNum > 16)
-            	  continue;
+            if (u2RxPktNum > 16) {
+                if (rxNum == 0)
+                    prEnhDataStr->rRxInfo.u.u2NumValidRx0Len = 0;
+                else
+                    prEnhDataStr->rRxInfo.u.u2NumValidRx1Len = 0;
+                continue;
+            }
 
             if(u2RxPktNum == 0)
                 continue;
@@ -2821,13 +2875,14 @@ nicRxSDIOAggReceiveRFBs (
 
             u4CurrAvailFreeRfbCnt = prRxCtrl->rFreeSwRfbList.u4NumElem;
 
-            // if SwRfb is not enough, abort reading this time
-             if(u4CurrAvailFreeRfbCnt < u2RxPktNum) {
+            // if SwRfb is not enough, yield to nicRxProcessRFBs() to refill
+            if(u4CurrAvailFreeRfbCnt < u2RxPktNum) {
     #if CFG_HIF_RX_STARVATION_WARNING
                 DbgPrint("FreeRfb is not enough: %d available, need %d\n", u4CurrAvailFreeRfbCnt, u2RxPktNum);
                 DbgPrint("Queued Count: %d / Dequeud Count: %d\n", prRxCtrl->u4QueuedCnt, prRxCtrl->u4DequeuedCnt);
     #endif
-                continue;
+                fgNeedYield = TRUE;
+                break;
             }
 
 #if CFG_SDIO_RX_ENHANCE
@@ -2847,7 +2902,7 @@ nicRxSDIOAggReceiveRFBs (
                     break;
                 }
 
-                if (ALIGN_4(u4RxLength + HIF_RX_HW_APPENDED_LEN) < u4RxAvailAggLen) {
+                if (ALIGN_4(u4RxLength + HIF_RX_HW_APPENDED_LEN) <= u4RxAvailAggLen) {
                     if (u4RxAggCount < u4CurrAvailFreeRfbCnt) {
                         u4RxAvailAggLen -= ALIGN_4(u4RxLength + HIF_RX_HW_APPENDED_LEN);
                         u4RxAggCount++;
@@ -2865,6 +2920,14 @@ nicRxSDIOAggReceiveRFBs (
                 }
             }
 
+            if (u4RxAggCount == 0) {
+                if (rxNum == 0)
+                    prEnhDataStr->rRxInfo.u.u2NumValidRx0Len = 0;
+                else
+                    prEnhDataStr->rRxInfo.u.u2NumValidRx1Len = 0;
+                continue;
+            }
+
             u4RxAggLength = (CFG_RX_COALESCING_BUFFER_SIZE - u4RxAvailAggLen);
             //DBGLOG(RX, INFO, ("u4RxAggCount = %d, u4RxAggLength = %d\n",
             //            u4RxAggCount, u4RxAggLength));
@@ -2874,26 +2937,41 @@ nicRxSDIOAggReceiveRFBs (
                          u4RxAggLength,
                          prRxCtrl->pucRxCoalescingBufPtr,
                          CFG_RX_COALESCING_BUFFER_SIZE);
-            if (!fgResult) {
+            if (!fgResult || HAL_TEST_FLAG(prAdapter, ADAPTER_FLAG_HW_ERR) || fgIsBusAccessFailed) {
                 DBGLOG(RX, ERROR, ("Read RX Agg Packet Error\n"));
-                continue;
+                prEnhDataStr->rRxInfo.u.u2NumValidRx0Len = 0;
+                prEnhDataStr->rRxInfo.u.u2NumValidRx1Len = 0;
+                return;
             }
 
             pucSrcAddr = prRxCtrl->pucRxCoalescingBufPtr;
             for (i = 0; i < u4RxAggCount; i++) {
                 UINT_16 u2PktLength;
+                UINT_32 u4CopyLen;
 
                 u2PktLength = (rxNum == 0 ?
                         prEnhDataStr->rRxInfo.u.au2Rx0Len[i] :
                         prEnhDataStr->rRxInfo.u.au2Rx1Len[i]);
+                u4CopyLen = ALIGN_4(u2PktLength + HIF_RX_HW_APPENDED_LEN);
+
+                if (u2PktLength < EVENT_HDR_SIZE || u4CopyLen > CFG_RX_MAX_PKT_SIZE) {
+                    DBGLOG(RX, ERROR, ("Invalid RX pkt len: %u\n", u2PktLength));
+                    RX_INC_CNT(prRxCtrl, RX_DROP_TOTAL_COUNT);
+                    pucSrcAddr += u4CopyLen;
+                    continue;
+                }
 
                 KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_RX_QUE);
                 QUEUE_REMOVE_HEAD(&prRxCtrl->rFreeSwRfbList, prSwRfb, P_SW_RFB_T);
                 KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_RX_QUE);
 
-                ASSERT(prSwRfb);
-                kalMemCopy(prSwRfb->pucRecvBuff, pucSrcAddr,
-                        ALIGN_4(u2PktLength + HIF_RX_HW_APPENDED_LEN));
+                if (!prSwRfb) {
+                    ASSERT(0);
+                    fgNeedYield = TRUE;
+                    break;
+                }
+
+                kalMemCopy(prSwRfb->pucRecvBuff, pucSrcAddr, u4CopyLen);
 
                 prHifRxHdr = prSwRfb->prHifRxHdr;
                 ASSERT(prHifRxHdr);
@@ -2908,28 +2986,44 @@ nicRxSDIOAggReceiveRFBs (
                 RX_INC_CNT(prRxCtrl, RX_MPDU_TOTAL_COUNT);
                 KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_RX_QUE);
 
-                pucSrcAddr += ALIGN_4(u2PktLength + HIF_RX_HW_APPENDED_LEN);
+                pucSrcAddr += u4CopyLen;
                 //prEnhDataStr->au4RxLength[i] = 0;
             }
 
 #if CFG_SDIO_RX_ENHANCE
-            kalMemCopy(prAdapter->prSDIOCtrl, (pucSrcAddr + 4), sizeof(ENHANCE_MODE_DATA_STRUCT_T));
+            if (u4RxAggCount == u2RxPktNum &&
+                !fgNeedYield &&
+                (pucSrcAddr + 4 + sizeof(ENHANCE_MODE_DATA_STRUCT_T)) <=
+                    (prRxCtrl->pucRxCoalescingBufPtr + CFG_RX_COALESCING_BUFFER_SIZE)) {
+                kalMemCopy(prAdapter->prSDIOCtrl, (pucSrcAddr + 4), sizeof(ENHANCE_MODE_DATA_STRUCT_T));
 
-            /* do the same thing what nicSDIOReadIntStatus() does */
-            if((prSDIOCtrl->u4WHISR & WHISR_TX_DONE_INT) == 0 &&
-                    (prSDIOCtrl->rTxInfo.au4WTSR[0] | prSDIOCtrl->rTxInfo.au4WTSR[1])) {
-                prSDIOCtrl->u4WHISR |= WHISR_TX_DONE_INT;
+                /* do the same thing what nicSDIOReadIntStatus() does */
+                if((prSDIOCtrl->u4WHISR & WHISR_TX_DONE_INT) == 0 &&
+                        (prSDIOCtrl->rTxInfo.au4WTSR[0] | prSDIOCtrl->rTxInfo.au4WTSR[1])) {
+                    prSDIOCtrl->u4WHISR |= WHISR_TX_DONE_INT;
+                }
+
+                if((prSDIOCtrl->u4WHISR & BIT(31)) == 0 &&
+                        HAL_GET_MAILBOX_READ_CLEAR(prAdapter) == TRUE &&
+                        (prSDIOCtrl->u4RcvMailbox0 != 0 || prSDIOCtrl->u4RcvMailbox1 != 0)) {
+                    prSDIOCtrl->u4WHISR |= BIT(31);
+                }
+
+                /* dispatch to interrupt handler with RX bits masked */
+                nicProcessIST_impl(prAdapter, prSDIOCtrl->u4WHISR & (~(WHISR_RX0_DONE_INT | WHISR_RX1_DONE_INT)));
             }
-
-            if((prSDIOCtrl->u4WHISR & BIT(31)) == 0 &&
-                    HAL_GET_MAILBOX_READ_CLEAR(prAdapter) == TRUE &&
-                    (prSDIOCtrl->u4RcvMailbox0 != 0 || prSDIOCtrl->u4RcvMailbox1 != 0)) {
-                prSDIOCtrl->u4WHISR |= BIT(31);
+            else {
+                /* Partial drain or yield: clear stale counts and let next IST re-read WHISR */
+                prEnhDataStr->rRxInfo.u.u2NumValidRx0Len = 0;
+                prEnhDataStr->rRxInfo.u.u2NumValidRx1Len = 0;
+                fgNeedYield = TRUE;
+                break;
             }
-
-            /* dispatch to interrupt handler with RX bits masked */
-            nicProcessIST_impl(prAdapter, prSDIOCtrl->u4WHISR & (~(WHISR_RX0_DONE_INT | WHISR_RX1_DONE_INT)));
 #endif
+        }
+
+        if (fgNeedYield) {
+            break;
         }
 
 #if !CFG_SDIO_RX_ENHANCE
@@ -3052,6 +3146,29 @@ nicProcessRxInterrupt (
 {
     ASSERT(prAdapter);
 
+#if CFG_SDIO_INTR_ENHANCE && CFG_SDIO_RX_AGG && CFG_SDIO_RX_ENHANCE
+    {
+        UINT_32 u4DrainRound = 0;
+
+        do {
+            nicRxSDIOAggReceiveRFBs(prAdapter);
+            nicRxProcessRFBs(prAdapter);
+            u4DrainRound++;
+        } while ((prAdapter->prSDIOCtrl->rRxInfo.u.u2NumValidRx0Len ||
+                  prAdapter->prSDIOCtrl->rRxInfo.u.u2NumValidRx1Len) &&
+                 u4DrainRound < 4 &&
+                 !HAL_TEST_FLAG(prAdapter, ADAPTER_FLAG_HW_ERR) &&
+                 !fgIsBusAccessFailed);
+
+        if ((prAdapter->prSDIOCtrl->rRxInfo.u.u2NumValidRx0Len ||
+             prAdapter->prSDIOCtrl->rRxInfo.u.u2NumValidRx1Len) &&
+            !HAL_TEST_FLAG(prAdapter, ADAPTER_FLAG_HW_ERR) &&
+            !fgIsBusAccessFailed) {
+            prAdapter->fgPendingRxEnhance = TRUE;
+            set_bit(GLUE_FLAG_INT_BIT, &prAdapter->prGlueInfo->u4Flag);
+        }
+    }
+#else
 #if CFG_SDIO_INTR_ENHANCE
     #if CFG_SDIO_RX_AGG
         nicRxSDIOAggReceiveRFBs(prAdapter);
@@ -3063,6 +3180,7 @@ nicProcessRxInterrupt (
 #endif /* CFG_SDIO_INTR_ENHANCE */
 
     nicRxProcessRFBs(prAdapter);
+#endif
 
     return;
 
@@ -3301,7 +3419,7 @@ nicRxWaitResponse (
         /* Read the packet length */
         HAL_MCR_RD(prAdapter, MCR_WRPLR, &u4Value);
 
-        if (!fgResult) {
+        if (!fgResult || HAL_TEST_FLAG(prAdapter, ADAPTER_FLAG_HW_ERR) || fgIsBusAccessFailed) {
             DBGLOG(RX, ERROR, ("Read Response Packet Error\n"));
             return WLAN_STATUS_FAILURE;
         }
@@ -3345,7 +3463,7 @@ nicRxWaitResponse (
                         u4MaxRespBufferLen);
 
             /* fgResult will be updated in MACRO */
-            if (!fgResult) {
+            if (!fgResult || HAL_TEST_FLAG(prAdapter, ADAPTER_FLAG_HW_ERR) || fgIsBusAccessFailed) {
                 DBGLOG(RX, ERROR, ("Read Response Packet Error\n"));
                 return WLAN_STATUS_FAILURE;
             }

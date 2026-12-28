@@ -392,6 +392,7 @@ saaFsmSteps (
 #endif /* CFG_SUPPORT_AAA */
                     {
 
+                        cnmTimerStopTimer(prAdapter, &prStaRec->rTxReqDoneOrRxRespTimer);
                         cnmTimerInitTimer(prAdapter,
                                 &prStaRec->rTxReqDoneOrRxRespTimer,
                                 (PFN_MGMT_TIMEOUT_FUNC)saaFsmRunEventTxReqTimeOut,
@@ -437,6 +438,7 @@ saaFsmSteps (
 #endif /* CFG_SUPPORT_AAA */
                     {
 
+                        cnmTimerStopTimer(prAdapter, &prStaRec->rTxReqDoneOrRxRespTimer);
                         cnmTimerInitTimer(prAdapter,
                                 &prStaRec->rTxReqDoneOrRxRespTimer,
                                 (PFN_MGMT_TIMEOUT_FUNC)saaFsmRunEventTxReqTimeOut,
@@ -469,6 +471,7 @@ saaFsmSteps (
 
                     if (assocSendReAssocReqFrame(prAdapter, prStaRec) != WLAN_STATUS_SUCCESS) {
 
+                        cnmTimerStopTimer(prAdapter, &prStaRec->rTxReqDoneOrRxRespTimer);
                         cnmTimerInitTimer(prAdapter,
                                 &prStaRec->rTxReqDoneOrRxRespTimer,
                                 (PFN_MGMT_TIMEOUT_FUNC)saaFsmRunEventTxReqTimeOut,
@@ -713,6 +716,10 @@ saaFsmRunEventStart (
             && (prStaRec->ucPhyTypeSet & PHY_TYPE_SET_802_11N)) {
             prBssInfo->fgAssoc40mBwAllowed =
                 cnmBss40mBwPermitted(prAdapter, prBssInfo->ucNetTypeIndex);
+            if (prBssInfo->eBand == BAND_2G4 &&
+                prAdapter->rWifiVar.rConnSettings.uc2G4BandwidthMode == CONFIG_BW_20M) {
+                prBssInfo->fgAssoc40mBwAllowed = FALSE;
+            }
         }
         else {
             prBssInfo->fgAssoc40mBwAllowed = FALSE;
@@ -1351,6 +1358,8 @@ saaFsmRunEventRxDisassoc (
                     if (STA_STATE_3 == prStaRec->ucStaState) {
                         P_MSG_AIS_ABORT_T prAisAbortMsg;
 
+                        cnmStaRecChangeState(prAdapter, prStaRec, STA_STATE_1);
+
                         prAisAbortMsg = (P_MSG_AIS_ABORT_T)cnmMemAlloc(prAdapter, RAM_TYPE_MSG, sizeof(MSG_AIS_ABORT_T));
                         if (!prAisAbortMsg) {
                             break;
@@ -1437,6 +1446,11 @@ saaFsmRunEventAbort (
 
     /* Cancel JOIN relative Timer */
     cnmTimerStopTimer(prAdapter, &prStaRec->rTxReqDoneOrRxRespTimer);
+
+    if (prStaRec->prChallengeText) {
+        cnmMemFree(prAdapter, prStaRec->prChallengeText);
+        prStaRec->prChallengeText = NULL;
+    }
 
     if (prStaRec->eAuthAssocState != AA_STATE_IDLE) {
 #if DBG

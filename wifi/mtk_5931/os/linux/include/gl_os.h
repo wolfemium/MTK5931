@@ -513,6 +513,7 @@
 
 #include <linux/timer.h>        /* struct timer_list */
 #include <linux/jiffies.h>      /* jiffies */
+#include <linux/ktime.h>        /* ktime_get_boottime */
 #include <linux/delay.h>        /* udelay and mdelay macro */
 
 /* mk802iv port: Android wakelock support removed */
@@ -586,6 +587,7 @@
 #endif
 
 extern BOOLEAN fgIsBusAccessFailed;
+extern BOOLEAN wlanIsNetDevOwned(struct net_device *prDev);
 
 /*******************************************************************************
 *                              C O N S T A N T S

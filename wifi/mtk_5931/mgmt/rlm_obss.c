@@ -284,6 +284,7 @@ rlmObssScanDone (
      */
     if ((prBssInfo->auc2G_20mReqChnlList[0] > 0 ||
          prBssInfo->auc2G_NonHtChnlList[0] > 0) &&
+        prBssInfo->prStaRecOfAP != NULL &&
         (prMsduInfo = (P_MSDU_INFO_T) cnmMgtPktAlloc(prAdapter,
                       MAC_TX_RESERVED_FIELD + PUBLIC_ACTION_MAX_LEN)) != NULL) {
 
@@ -295,9 +296,11 @@ rlmObssScanDone (
             ((UINT_32)(prMsduInfo->prPacket) + MAC_TX_RESERVED_FIELD);
 
         prTxFrame->u2FrameCtrl = MAC_FRAME_ACTION;
+        prTxFrame->u2Duration = 0;
         COPY_MAC_ADDR(prTxFrame->aucDestAddr, prBssInfo->aucBSSID);
         COPY_MAC_ADDR(prTxFrame->aucSrcAddr, prBssInfo->aucOwnMacAddr);
         COPY_MAC_ADDR(prTxFrame->aucBSSID, prBssInfo->aucBSSID);
+        prTxFrame->u2SeqCtrl = 0;
 
         prTxFrame->ucCategory = CATEGORY_PUBLIC_ACTION;
         prTxFrame->ucAction = ACTION_PUBLIC_20_40_COEXIST;

@@ -1694,7 +1694,10 @@ scanAddToBssDesc (
         }
 
         /* if Timestamp has been reset, re-generate BSS DESC 'cause AP should have reset itself */
-        if(prBssDesc->eBSSType == BSS_TYPE_INFRASTRUCTURE && u8Timestamp < prBssDesc->u8TimeStamp.QuadPart) {
+        if(prBssDesc->eBSSType == BSS_TYPE_INFRASTRUCTURE &&
+           u8Timestamp < prBssDesc->u8TimeStamp.QuadPart &&
+           !prBssDesc->fgIsConnecting &&
+           !prBssDesc->fgIsConnected) {
             scanRemoveBssDescByBssid(prAdapter, prBssDesc->aucBSSID);
 
             prBssDesc = scanAllocateBssDesc(prAdapter);
@@ -1812,7 +1815,7 @@ scanAddToBssDesc (
             break;
 
         case ELEM_ID_TIM:
-            if (IE_LEN(pucIE) <= ELEM_MAX_LEN_TIM) {
+            if (IE_LEN(pucIE) >= 2 && IE_LEN(pucIE) <= ELEM_MAX_LEN_TIM) {
                 prBssDesc->ucDTIMPeriod = TIM_IE(pucIE)->ucDTIMPeriod;
             }
             break;

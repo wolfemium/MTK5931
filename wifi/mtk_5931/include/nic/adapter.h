@@ -1161,6 +1161,7 @@ struct _ADAPTER_T {
     RX_CTRL_T               rRxCtrl;
 
     P_SDIO_CTRL_T           prSDIOCtrl;
+    BOOLEAN                 fgPendingRxEnhance;
 
 #if (MT6620_E1_ASIC_HIFSYS_WORKAROUND == 1)
     /* Element for MT6620 E1 HIFSYS workaround */

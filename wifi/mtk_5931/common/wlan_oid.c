@@ -2975,12 +2975,10 @@ wlanoidSetAddWep (
 
     prParamKey->u4Length = OFFSET_OF(PARAM_KEY_T, aucKeyMaterial) + prNewWepKey->u4KeyLength;
 
-    wlanoidSetAddKey(prAdapter,
+    return wlanoidSetAddKey(prAdapter,
         (PVOID)prParamKey,
         prParamKey->u4Length,
         &u4SetLen);
-
-    return WLAN_STATUS_PENDING;
 } /* wlanoidSetAddWep */
 
 
@@ -3059,12 +3057,10 @@ wlanoidSetRemoveWep (
 
     kalMemCopy(rRemoveKey.arBSSID, aucBCAddr, MAC_ADDR_LEN);
 
-    wlanoidSetRemoveKey(prAdapter,
+    return wlanoidSetRemoveKey(prAdapter,
         (PVOID)&rRemoveKey,
         sizeof(PARAM_REMOVE_KEY_T),
         &u4SetLen);
-
-    return WLAN_STATUS_PENDING;
 } /* wlanoidSetRemoveWep */
 
 
@@ -3119,8 +3115,10 @@ wlanoidSetAddKey (
     prNewKey = (P_PARAM_KEY_T) pvSetBuffer;
 
     /* Verify the key structure length. */
-    if (prNewKey->u4Length > u4SetBufferLen) {
-        DBGLOG(REQ, WARN, ("Invalid key structure length (%d) greater than total buffer length (%d)\n",
+    if (u4SetBufferLen < OFFSET_OF(PARAM_KEY_T, aucKeyMaterial) ||
+        prNewKey->u4Length < OFFSET_OF(PARAM_KEY_T, aucKeyMaterial) ||
+        prNewKey->u4Length > u4SetBufferLen) {
+        DBGLOG(REQ, WARN, ("Invalid key structure length (%d) vs total buffer length (%d)\n",
                           (UINT_8)prNewKey->u4Length,
                           (UINT_8)u4SetBufferLen));
 
@@ -6912,9 +6910,12 @@ wlanoidQueryMulticastList(
          return WLAN_STATUS_ADAPTER_NOT_READY;
      }
 
+     kalMemZero(&rCmdMacMcastAddr, sizeof(rCmdMacMcastAddr));
      rCmdMacMcastAddr.u4NumOfGroupAddr = u4SetBufferLen / MAC_ADDR_LEN;
      rCmdMacMcastAddr.ucNetTypeIndex = ucNetTypeIndex;
-     kalMemCopy(rCmdMacMcastAddr.arAddress, pvSetBuffer, u4SetBufferLen);
+     if (u4SetBufferLen > 0) {
+         kalMemCopy(rCmdMacMcastAddr.arAddress, pvSetBuffer, u4SetBufferLen);
+     }
 
      return wlanSendSetQueryCmd(prAdapter,
             CMD_ID_MAC_MCAST_ADDR,
@@ -7180,6 +7181,10 @@ wlanoidSetAcpiDevicePowerState (
     ASSERT(pu4SetInfoLen);
 
     *pu4SetInfoLen = sizeof(PARAM_DEVICE_POWER_STATE);
+
+    if (u4SetBufferLen < sizeof(PARAM_DEVICE_POWER_STATE)) {
+        return WLAN_STATUS_INVALID_LENGTH;
+    }
 
     ASSERT(pvSetBuffer);
     prPowerState = (PPARAM_DEVICE_POWER_STATE) pvSetBuffer;
@@ -8176,14 +8181,30 @@ wlanoidSetNetworkAddress(
     u4IpAddressCount = 0;
 
     prNetworkAddress = prNetworkAddressList->arAddress;
-    for ( i = 0 ; i < prNetworkAddressList->u4AddressCount ; i++) {
-        if (prNetworkAddress->u2AddressType == PARAM_PROTOCOL_ID_TCP_IP &&
-                prNetworkAddress->u2AddressLength == sizeof(PARAM_NETWORK_ADDRESS_IP)) {
-            u4IpAddressCount++;
-        }
+    {
+        PUINT_8 pucEnd = (PUINT_8)pvSetBuffer + u4SetBufferLen;
+        UINT_32 u4AddrHdrLen = OFFSET_OF(PARAM_NETWORK_ADDRESS, aucAddress);
 
-        prNetworkAddress = (P_PARAM_NETWORK_ADDRESS) ((UINT_32) prNetworkAddress +
-            (UINT_32) (prNetworkAddress->u2AddressLength + OFFSET_OF(PARAM_NETWORK_ADDRESS, aucAddress)));
+        for ( i = 0 ; i < prNetworkAddressList->u4AddressCount ; i++) {
+            UINT_32 u4EntryLen;
+
+            if ((PUINT_8)prNetworkAddress + u4AddrHdrLen > pucEnd) {
+                return WLAN_STATUS_INVALID_DATA;
+            }
+            u4EntryLen = u4AddrHdrLen + (UINT_32)prNetworkAddress->u2AddressLength;
+            if ((PUINT_8)prNetworkAddress + u4EntryLen > pucEnd) {
+                return WLAN_STATUS_INVALID_DATA;
+            }
+
+            if (prNetworkAddress->u2AddressType == PARAM_PROTOCOL_ID_TCP_IP &&
+                    prNetworkAddress->u2AddressLength == sizeof(PARAM_NETWORK_ADDRESS_IP)) {
+                if (u4IpAddressCount < 255) {
+                    u4IpAddressCount++;
+                }
+            }
+
+            prNetworkAddress = (P_PARAM_NETWORK_ADDRESS)((PUINT_8)prNetworkAddress + u4EntryLen);
+        }
     }
 
     // construct payload of command packet
@@ -8198,6 +8219,8 @@ wlanoidSetNetworkAddress(
     if(prCmdNetworkAddressList == NULL)
         return WLAN_STATUS_FAILURE;
 
+    kalMemZero(prCmdNetworkAddressList, u4CmdSize);
+
     // fill P_CMD_SET_NETWORK_ADDRESS_LIST
     prCmdNetworkAddressList->ucNetTypeIndex = NETWORK_TYPE_AIS_INDEX;
 
@@ -8208,7 +8231,7 @@ wlanoidSetNetworkAddress(
 
         DBGLOG(REQ, INFO, ("u4IpAddressCount (%d)\n", u4IpAddressCount));
 
-        for (i = 0, j = 0 ; i < prNetworkAddressList->u4AddressCount ; i++) {
+        for (i = 0, j = 0 ; i < prNetworkAddressList->u4AddressCount && j < u4IpAddressCount ; i++) {
             if (prNetworkAddress->u2AddressType == PARAM_PROTOCOL_ID_TCP_IP &&
                     prNetworkAddress->u2AddressLength == sizeof(PARAM_NETWORK_ADDRESS_IP)) {
                 prNetAddrIp = (P_PARAM_NETWORK_ADDRESS_IP)prNetworkAddress->aucAddress;
@@ -9189,7 +9212,7 @@ wlanoidSetWSCAssocInfo (
     DEBUGFUNC("wlanoidSetWSCAssocInfo");
     DBGLOG(REQ, LOUD, ("\r\n"));
 
-    if(u4SetBufferLen == 0)
+    if(u4SetBufferLen == 0 || u4SetBufferLen > sizeof(prAdapter->prGlueInfo->aucWSCAssocInfoIE))
         return WLAN_STATUS_INVALID_LENGTH;
 
     *pu4SetInfoLen = u4SetBufferLen;

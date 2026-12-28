@@ -729,13 +729,25 @@ mboxRcvAllMsg (
 
     prMbox = &(prAdapter->arMbox[eMboxId]);
 
-    while (!LINK_IS_EMPTY(&prMbox->rLinkHead) ) {
+    while (TRUE) {
         KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_MAILBOX);
+        if (LINK_IS_EMPTY(&prMbox->rLinkHead)) {
+            KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_MAILBOX);
+            break;
+        }
         LINK_REMOVE_HEAD(&prMbox->rLinkHead, prMsg, P_MSG_HDR_T);
         KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_MAILBOX);
 
-        ASSERT(prMsg);
-        MBOX_HNDL_MSG(prAdapter, prMsg);
+        if (!prMsg) {
+            break;
+        }
+        if (prMsg->eMsgId < MID_TOTAL_NUM) {
+            MBOX_HNDL_MSG(prAdapter, prMsg);
+        }
+        else {
+            ASSERT(0);
+            cnmMemFree(prAdapter, prMsg);
+        }
     }
 
 }
@@ -792,12 +804,18 @@ mboxDestroy (
     for (i = 0; i < MBOX_ID_TOTAL_NUM; i++) {
         prMbox = &(prAdapter->arMbox[i]);
 
-        while (!LINK_IS_EMPTY(&prMbox->rLinkHead) ) {
+        while (TRUE) {
             KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_MAILBOX);
+            if (LINK_IS_EMPTY(&prMbox->rLinkHead)) {
+                KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_MAILBOX);
+                break;
+            }
             LINK_REMOVE_HEAD(&prMbox->rLinkHead, prMsg, P_MSG_HDR_T);
             KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_MAILBOX);
 
-            ASSERT(prMsg);
+            if (!prMsg) {
+                break;
+            }
             cnmMemFree(prAdapter, prMsg);
         }
     }

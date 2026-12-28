@@ -277,6 +277,10 @@ mtk_cfg80211_add_key (
     }
     
     if(params->key) {
+        if (params->key_len < 0 || params->key_len > (int)sizeof(rKey.aucKeyMaterial)) {
+            DBGLOG(REQ, WARN, ("invalid key length (%d)\n", params->key_len));
+            return -EINVAL;
+        }
         //rKey.aucKeyMaterial[0] = kalMemAlloc(params->key_len, VIR_MEM_TYPE);
         kalMemCopy(rKey.aucKeyMaterial, params->key, params->key_len);
         if (params->key_len == 32) {
@@ -285,6 +289,9 @@ mtk_cfg80211_add_key (
             kalMemCopy(&rKey.aucKeyMaterial[16], tmp2, 8);
             kalMemCopy(&rKey.aucKeyMaterial[24], tmp1, 8);
         }
+    }
+    else if (params->key_len != 0) {
+        return -EINVAL;
     }
 
     rKey.u4KeyLength = params->key_len;
@@ -456,11 +463,18 @@ mtk_cfg80211_get_station (
     ASSERT(prGlueInfo);
 
     kalMemZero(arBssid, MAC_ADDR_LEN);
-    wlanQueryInformation(prGlueInfo->prAdapter,
+    rStatus = kalIoctl(prGlueInfo,
             wlanoidQueryBssid,
             &arBssid[0],
             sizeof(arBssid),
+            TRUE,
+            FALSE,
+            FALSE,
+            FALSE,
             &u4BufLen);
+    if (rStatus != WLAN_STATUS_SUCCESS) {
+        return -ENOENT;
+    }
 
     /* 1. check BSSID */
     if(UNEQUAL_MAC_ADDR(arBssid, mac)) {
@@ -538,14 +552,17 @@ mtk_cfg80211_scan (
     WLAN_STATUS rStatus;
     UINT_32 u4BufLen;
     PARAM_SCAN_REQUEST_EXT_T rScanRequest;
+    GLUE_SPIN_LOCK_DECLARATION();
 
     prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
     ASSERT(prGlueInfo);
     
     kalMemZero(&rScanRequest, sizeof(PARAM_SCAN_REQUEST_EXT_T));
     
-    /* check if there is any pending scan not yet finished */
+    /* check if there is any pending scan not yet finished and reserve slot */
+    GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
     if(prGlueInfo->prScanRequest != NULL) {
+        GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
         return -EBUSY;
     }
 
@@ -556,8 +573,12 @@ mtk_cfg80211_scan (
         COPY_SSID(rScanRequest.rSsid.aucSsid, rScanRequest.rSsid.u4SsidLen, request->ssids[0].ssid, request->ssids[0].ssid_len);
     }
     else {
+        GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
         return -EINVAL;
     }
+
+    prGlueInfo->prScanRequest = request;
+    GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
 
     if(request->ie_len > 0) {
         rScanRequest.u4IELength = request->ie_len;
@@ -576,15 +597,16 @@ mtk_cfg80211_scan (
 
     if (rStatus != WLAN_STATUS_SUCCESS) {
         DBGLOG(REQ, WARN, ("scan error:%lx\n", rStatus));
+        GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
+        if (prGlueInfo->prScanRequest == request) {
+            prGlueInfo->prScanRequest = NULL;
+        }
+        GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
         return -EINVAL;
     }
 
-    prGlueInfo->prScanRequest = request;
-
     return 0;
 }
-
-static UINT_8 wepBuf[48];
 
 /*----------------------------------------------------------------------------*/
 /*!
@@ -608,7 +630,7 @@ mtk_cfg80211_connect (
     WLAN_STATUS rStatus;
     UINT_32 u4BufLen;
     ENUM_PARAM_ENCRYPTION_STATUS_T eEncStatus;
-    ENUM_PARAM_AUTH_MODE_T eAuthMode;
+    ENUM_PARAM_AUTH_MODE_T eAuthMode = AUTH_MODE_OPEN;
     UINT_32 cipher;
     PARAM_SSID_T rNewSsid;
     BOOLEAN fgCarryWPSIE = FALSE;
@@ -649,10 +671,10 @@ mtk_cfg80211_connect (
 	prGlueInfo->rWpaInfo.u4Mfp = IW_AUTH_MFP_DISABLED;
 #endif
 
-    if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_1)
-        prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_WPA;
-    else if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_2)
+    if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_2)
         prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_WPA2;
+    else if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_1)
+        prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_WPA;
     else
         prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_DISABLED;
  
@@ -782,7 +804,8 @@ mtk_cfg80211_connect (
         if (cfgSrchDesiredWPSIE((PUINT_8)sme->ie,
                     sme->ie_len,
                     0xDD,
-                    (PUINT_8 *)&prDesiredIE)) {
+                    (PUINT_8 *)&prDesiredIE) &&
+            IE_SIZE(prDesiredIE) <= sizeof(prGlueInfo->aucWSCAssocInfoIE)) {
             prGlueInfo->fgWpsActive = TRUE;
             fgCarryWPSIE = TRUE;
 
@@ -861,17 +884,18 @@ mtk_cfg80211_connect (
     }
 
     if (sme->key_len != 0 && prGlueInfo->rWpaInfo.u4WpaVersion == IW_AUTH_WPA_VERSION_DISABLED) {
-        P_PARAM_WEP_T prWepKey = (P_PARAM_WEP_T) wepBuf;
+        UINT_8 aucWepBuf[48];
+        P_PARAM_WEP_T prWepKey = (P_PARAM_WEP_T) aucWepBuf;
         
-        kalMemSet(prWepKey, 0, sizeof(wepBuf));
+        kalMemSet(prWepKey, 0, sizeof(aucWepBuf));
+        if (sme->key_len > 32 || !sme->key) {
+            DBGLOG(REQ, WARN, ("Invalid WEP key length (%u)\n", sme->key_len));
+            return -EINVAL;
+        }
         prWepKey->u4Length = 12 + sme->key_len;
         prWepKey->u4KeyLength = (UINT_32) sme->key_len;
         prWepKey->u4KeyIndex = (UINT_32) sme->key_idx;
         prWepKey->u4KeyIndex |= BIT(31);
-        if (prWepKey->u4KeyLength > 32) {
-            DBGLOG(REQ, WARN, ("Too long key length (%u)\n", prWepKey->u4KeyLength));
-            return -EINVAL;
-        }
         kalMemCopy(prWepKey->aucKeyMaterial, sme->key, prWepKey->u4KeyLength);
 
         rStatus = kalIoctl(prGlueInfo,
@@ -1032,7 +1056,11 @@ mtk_cfg80211_join_ibss (
     }
 
     /* set SSID */
-    kalMemCopy(rNewSsid.aucSsid, params->ssid, params->ssid_len);
+    if (!params->ssid || params->ssid_len > PARAM_MAX_LEN_SSID) {
+        return -EINVAL;
+    }
+    kalMemZero(&rNewSsid, sizeof(rNewSsid));
+    COPY_SSID(rNewSsid.aucSsid, rNewSsid.u4SsidLen, params->ssid, params->ssid_len);
     rStatus = kalIoctl(prGlueInfo,
             wlanoidSetSsid,
             (PVOID) &rNewSsid,
@@ -1049,9 +1077,6 @@ mtk_cfg80211_join_ibss (
     }
 
     return 0;
-
-
-    return -EINVAL;
 }
 
 
@@ -1259,12 +1284,13 @@ mtk_cfg80211_flush_pmksa (
     prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
     ASSERT(prGlueInfo);
 
-    prPmkid =(P_PARAM_PMKID_T)kalMemAlloc(8, VIR_MEM_TYPE);
+    prPmkid = (P_PARAM_PMKID_T)kalMemAlloc(sizeof(PARAM_PMKID_T), VIR_MEM_TYPE);
     if (!prPmkid) {
         DBGLOG(INIT, INFO, ("Can not alloc memory for IW_PMKSA_FLUSH\n"));
         return -ENOMEM;
     }
     
+    kalMemZero(prPmkid, sizeof(PARAM_PMKID_T));
     prPmkid->u4Length = 8;
     prPmkid->u4BSSIDInfoCount = 0;
     
@@ -1281,7 +1307,7 @@ mtk_cfg80211_flush_pmksa (
     if (rStatus != WLAN_STATUS_SUCCESS) {
         DBGLOG(INIT, INFO, ("flush pmkid error:%lx\n", rStatus));
     }
-    kalMemFree(prPmkid, VIR_MEM_TYPE, 8);
+    kalMemFree(prPmkid, VIR_MEM_TYPE, sizeof(PARAM_PMKID_T));
 
     return 0;
 }

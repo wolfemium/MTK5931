@@ -644,6 +644,7 @@ scnFsmMsgAbort (
         if(prScanCancel->ucSeqNum == prScanParam->ucSeqNum &&
                 prScanCancel->ucNetTypeIndex == (UINT_8)prScanParam->eNetTypeIndex) {
             /* send cancel message to firmware domain */
+            kalMemZero(&rCmdScanCancel, sizeof(rCmdScanCancel));
             rCmdScanCancel.ucSeqNum = prScanParam->ucSeqNum;
 
 #if CFG_ENABLE_WIFI_DIRECT
@@ -671,7 +672,8 @@ scnFsmMsgAbort (
             scnFsmGenerateScanDoneMsg(prAdapter,
                     prScanParam->ucSeqNum,
                     (UINT_8)prScanParam->eNetTypeIndex,
-                    SCAN_STATUS_CANCELLED);
+                    SCAN_STATUS_CANCELLED,
+                    prScanParam->fgIsObssScan);
 
             /* switch to next pending scan */
             scnFsmSteps(prAdapter, SCAN_STATE_IDLE);
@@ -924,11 +926,15 @@ scnFsmRemovePendingMsg (
         }
 
         if(prRemoveLinkEntry) {
+            BOOLEAN fgIsPendingObss = (prRemoveMsgHdr->eMsgId == MID_RLM_SCN_SCAN_REQ ||
+                                       prRemoveMsgHdr->eMsgId == MID_RLM_SCN_SCAN_REQ_V2);
+
             /* generate scan-done event for caller */
             scnFsmGenerateScanDoneMsg(prAdapter,
                     ucSeqNum,
                     ucNetTypeIndex,
-                    SCAN_STATUS_CANCELLED);
+                    SCAN_STATUS_CANCELLED,
+                    fgIsPendingObss);
 
             /* remove from pending list */
             LINK_REMOVE_KNOWN_ENTRY(&(prScanInfo->rPendingMsgList), prRemoveLinkEntry);
@@ -982,7 +988,8 @@ scnEventScanDone (
         scnFsmGenerateScanDoneMsg(prAdapter,
                 prScanParam->ucSeqNum,
                 (UINT_8)prScanParam->eNetTypeIndex,
-                SCAN_STATUS_DONE);
+                SCAN_STATUS_DONE,
+                prScanParam->fgIsObssScan);
 
         /* switch to next pending scan */
         scnFsmSteps(prAdapter, SCAN_STATE_IDLE);
@@ -1011,17 +1018,13 @@ scnFsmGenerateScanDoneMsg (
     IN P_ADAPTER_T          prAdapter,
     IN UINT_8               ucSeqNum,
     IN UINT_8               ucNetTypeIndex,
-    IN ENUM_SCAN_STATUS     eScanStatus
+    IN ENUM_SCAN_STATUS     eScanStatus,
+    IN BOOLEAN              fgIsObssScan
     )
 {
-    P_SCAN_INFO_T prScanInfo;
-    P_SCAN_PARAM_T prScanParam;
     P_MSG_SCN_SCAN_DONE prScanDoneMsg;
 
     ASSERT(prAdapter);
-
-    prScanInfo = &(prAdapter->rWifiVar.rScanInfo);
-    prScanParam = &prScanInfo->rScanParam;
 
     prScanDoneMsg = (P_MSG_SCN_SCAN_DONE)cnmMemAlloc(prAdapter, RAM_TYPE_MSG, sizeof(MSG_SCN_SCAN_DONE));
     if (!prScanDoneMsg) {
@@ -1029,7 +1032,7 @@ scnFsmGenerateScanDoneMsg (
         return;
     }
 
-    if(prScanParam->fgIsObssScan == TRUE) {
+    if(fgIsObssScan == TRUE) {
         prScanDoneMsg->rMsgHdr.eMsgId = MID_SCN_RLM_SCAN_DONE;
     }
     else {
@@ -1053,7 +1056,8 @@ scnFsmGenerateScanDoneMsg (
         default:
             DBGLOG(SCN, LOUD, ("Unexpected Network Type: %d\n", ucNetTypeIndex));
             ASSERT(0);
-            break;
+            cnmMemFree(prAdapter, prScanDoneMsg);
+            return;
         }
     }
 

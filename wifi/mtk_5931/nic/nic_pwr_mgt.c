@@ -545,7 +545,19 @@ nicpmSetAcpiPowerD0 (
             do {
                 /* 1.0 whole-chip reset except HIFSYS */
                 HAL_MCR_WR(prAdapter, MCR_WMCSR, WMCSR_CHIP_RST);
-                HAL_MCR_WR(prAdapter, MCR_WMCSR, 0);
+                {
+                    int rst_try;
+                    kalMsleep(20);
+                    for (rst_try = 0; rst_try < 10; rst_try++) {
+                        if (kalDevRegWrite(prAdapter->prGlueInfo, MCR_WMCSR, 0))
+                            break;
+                        kalMsleep(10);
+                    }
+                    if (rst_try == 10) {
+                        HAL_MCR_WR(prAdapter, MCR_WMCSR, 0);
+                    }
+                }
+                kalMsleep(120);
 
                 /* 1.1 wait for INIT_RDY */
                 i = 0;
@@ -570,6 +582,10 @@ nicpmSetAcpiPowerD0 (
                         i++;
                         kalMsleep(10);
                     }
+                }
+
+                if (u4Status != WLAN_STATUS_SUCCESS) {
+                    break;
                 }
 
                 /* 1.2 set KSEL/FLEN */
@@ -603,6 +619,10 @@ nicpmSetAcpiPowerD0 (
                     }
                 }
 
+                if (u4Status != WLAN_STATUS_SUCCESS) {
+                    break;
+                }
+
                 /* 2.1 turn on HIFSYS firmware download mode */
                 HAL_MCR_WR(prAdapter, MCR_FWDLSR, FWDLSR_FWDL_MODE);
 
@@ -625,6 +645,10 @@ nicpmSetAcpiPowerD0 (
                         u4Status = WLAN_STATUS_FAILURE;
                         break;
                     }
+                }
+
+                if (u4Status != WLAN_STATUS_SUCCESS) {
+                    break;
                 }
 
                 /* 4.1 poll FWDL_OK & FWDL_FAIL bits */
@@ -654,10 +678,19 @@ nicpmSetAcpiPowerD0 (
                     }
                 }
 
+                if (u4Status != WLAN_STATUS_SUCCESS) {
+                    break;
+                }
+
                 /* 4.2 turn off HIFSYS download mode */
                 HAL_MCR_WR(prAdapter, MCR_FWDLSR, 0);
 
             } while (FALSE);
+
+            kalFirmwareImageUnmapping(prAdapter->prGlueInfo, prFwMappingHandle, pvFwImageMapFile);
+            if (u4Status != WLAN_STATUS_SUCCESS) {
+                break;
+            }
         }
         else {
             DBGLOG(INIT, ERROR, ("No Firmware found!\n"));
@@ -694,6 +727,10 @@ nicpmSetAcpiPowerD0 (
             }
         }
 
+        if (u4Status != WLAN_STATUS_SUCCESS) {
+            break;
+        }
+
 #if defined(MT5931)
         // Acquire LP-OWN
         ACQUIRE_POWER_CONTROL_FROM_PM(prAdapter);
@@ -701,12 +738,20 @@ nicpmSetAcpiPowerD0 (
         nicpmSetDriverOwn(prAdapter);
     #endif
 
+        if (prAdapter->fgIsFwOwn == TRUE) {
+            DBGLOG(INIT, ERROR, ("nicpmSetDriverOwn() failed!\n"));
+            u4Status = WLAN_STATUS_FAILURE;
+            break;
+        }
+
         /* 2. Initialize the Adapter */
         if ( (u4Status = nicInitializeAdapter(prAdapter)) != WLAN_STATUS_SUCCESS ) {
             DBGLOG(INIT, ERROR, ("nicInitializeAdapter failed!\n"));
             u4Status = WLAN_STATUS_FAILURE;
             break;
         }
+
+        nicRxPostInitialize(prAdapter);
 #endif
 
         if(u4Status == WLAN_STATUS_SUCCESS) {
@@ -718,6 +763,10 @@ nicpmSetAcpiPowerD0 (
 
             /* 6.2 reset TX Resource for normal operation */
             nicTxResetResource(prAdapter);
+
+#if CFG_SUPPORT_OSC_SETTING && defined(MT5931)
+            wlanSetMcuOscStableTime(prAdapter, 0);
+#endif
 
             /* 6.3 Enable interrupt */
             nicEnableInterrupt(prAdapter);

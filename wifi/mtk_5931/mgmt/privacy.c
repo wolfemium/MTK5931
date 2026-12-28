@@ -574,26 +574,37 @@ secRxPortControlCheck (
     IN P_SW_RFB_T           prSWRfb
     )
 {
+    P_STA_RECORD_T prStaRec;
+    ENUM_PARAM_AUTH_MODE_T eAuthMode;
+
+    ASSERT(prAdapter);
     ASSERT(prSWRfb);
 
-#if 0
-    /* whsu:Todo: Process MGMT and DATA */
-    if (prSWRfb->prStaRec) {
-        if (prSWRfb->prStaRec->fgPortBlock == TRUE) {
-            if (1 /* prSWRfb->fgIsDataFrame and not 1x*/ &&
-                (g_prWifiVar->rConnSettings.eAuthMode >= AUTH_MODE_WPA)){
-                //DBGLOG(SEC, WARN, ("Drop Rx data due port control !\r\n"));
-                return TRUE; /* Todo: whsu FALSE; */
+    prStaRec = cnmGetStaRecByIndex(prAdapter, prSWRfb->ucStaRecIdx);
+    if (!prStaRec) {
+        return TRUE;
+    }
+
+    eAuthMode = prAdapter->rWifiVar.rConnSettings.eAuthMode;
+    if (IS_STA_IN_AIS(prStaRec) &&
+        eAuthMode >= AUTH_MODE_WPA &&
+        eAuthMode != AUTH_MODE_WPA_NONE &&
+        prAdapter->rWifiVar.rConnSettings.eEncStatus != ENUM_ENCRYPTION_DISABLED &&
+        !prAdapter->rWifiVar.rAisSpecificBssInfo.fgTransmitKeyExist) {
+        if (prSWRfb->u2PacketLen >= ETHER_HEADER_LEN && prSWRfb->pvHeader) {
+            PUINT_8 pucHdr = (PUINT_8)prSWRfb->pvHeader;
+            UINT_16 u2Etype = ((UINT_16)pucHdr[ETH_TYPE_LEN_OFFSET] << 8) |
+                              (UINT_16)pucHdr[ETH_TYPE_LEN_OFFSET + 1];
+
+            if (u2Etype == ETH_P_1X || u2Etype == ETH_P_PRE_1X) {
+                return TRUE;
             }
-            //if (!RX_STATUS_IS_PROTECT(prSWRfb->prRxStatus)) {
-            //  DBGLOG(RSN, WARN, ("Drop rcv non-encrypted data frame!\n"));
-            //  return FALSE;
-            //}
         }
+
+        DBGLOG(RSN, WARN, ("Drop Rx data before PTK installation (len=%u)\n", prSWRfb->u2PacketLen));
+        return FALSE;
     }
-    else {
-    }
-#endif
+
     return TRUE;
 }
 

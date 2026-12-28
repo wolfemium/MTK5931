@@ -1,6 +1,6 @@
 # AKMS build definition for the MediaTek MT5931 SDIO Wi-Fi driver.
 modname=mt5931
-modver=2013.1.4
+modver=2013.1.5
 built_modules='mt5931.ko'
 
 build() {

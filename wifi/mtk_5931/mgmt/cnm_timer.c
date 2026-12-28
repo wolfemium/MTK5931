@@ -326,7 +326,7 @@ cnmTimerStopTimer_impl (
          * this dummy timeout will still happen, but it is OK.
          */
         if (LINK_IS_EMPTY(&prRootTimer->rLinkHead)) {
-            kalCancelTimer(prAdapter->prGlueInfo);
+            kalCancelTimerNoSync(prAdapter->prGlueInfo);
 
             if (fgAcquireSpinlock && prRootTimer->fgWakeLocked) {
                 KAL_WAKE_UNLOCK(prAdapter, &prRootTimer->rWakeLock);
@@ -492,6 +492,7 @@ cnmTimerDoTimeOutCheck (
                 KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_TIMER);
                 (pfMgmtTimeOutFunc)(prAdapter, u4TimeoutData);
                 KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_TIMER);
+                rCurSysTime = kalGetTimeTick();
             }
 
             /* Search entire list again because of nest del and add timers
@@ -513,10 +514,17 @@ cnmTimerDoTimeOutCheck (
      */
     fgNeedWakeLock = FALSE;
     if (!LINK_IS_EMPTY(prTimerList)) {
-        ASSERT(TIME_AFTER(prRootTimer->rNextExpiredSysTime, rCurSysTime));
+        OS_SYSTIME rNextTimeout;
 
-        fgNeedWakeLock = cnmTimerSetTimer(prAdapter, (OS_SYSTIME)
-            ((INT_32)prRootTimer->rNextExpiredSysTime - (INT_32)rCurSysTime));
+        rCurSysTime = kalGetTimeTick();
+        if (TIME_AFTER(prRootTimer->rNextExpiredSysTime, rCurSysTime)) {
+            rNextTimeout = (OS_SYSTIME)((UINT_32)prRootTimer->rNextExpiredSysTime - (UINT_32)rCurSysTime);
+        }
+        else {
+            rNextTimeout = 1;
+        }
+
+        fgNeedWakeLock = cnmTimerSetTimer(prAdapter, rNextTimeout);
     }
 
     if (prRootTimer->fgWakeLocked && !fgNeedWakeLock) {

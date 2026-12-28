@@ -1424,10 +1424,11 @@ wlanAdapterStart (
                 HAL_MCR_WR(prAdapter, MCR_WMCSR, WMCSR_CHIP_RST);
                 {
                     int rst_try;
+                    kalMsleep(20);
                     for (rst_try = 0; rst_try < 10; rst_try++) {
-                        kalMsleep(10);
                         if (kalDevRegWrite(prAdapter->prGlueInfo, MCR_WMCSR, 0))
                             break;
+                        kalMsleep(10);
                     }
                     if (rst_try == 10) {
                         HAL_MCR_WR(prAdapter, MCR_WMCSR, 0);
@@ -1610,6 +1611,10 @@ wlanAdapterStart (
             }
         }
 
+        if (u4Status != WLAN_STATUS_SUCCESS) {
+            break;
+        }
+
 #if defined(MT5931)
         // Acquire LP-OWN
         DBGLOG(INIT, TRACE, ("wlanAdapterStart(): Acquiring LP-OWN\n"));
@@ -1765,16 +1770,7 @@ wlanAdapterStart (
 #else
         prAdapter->u4PowerMode = ENUM_PSP_CONTINUOUS_ACTIVE;
 #endif
-        {/*CR:WCNAE00007101*/
-            struct net_device *prDev = prAdapter->prGlueInfo->prDevHandler;
-
-            if (prDev != NULL) {
-                glBusSetIrq(prDev, NULL, prAdapter->prGlueInfo );
-            }
-            else {
-                printk(KERN_INFO "Skip glBusSetIrq because of the prDev\n");
-            }
-        }
+        /* IRQ is already claimed in wlanProbe() via glBusSetIrq() */
         nicConfigPowerSaveProfile(
             prAdapter,
             NETWORK_TYPE_AIS_INDEX, //FIXIT
@@ -1830,6 +1826,8 @@ wlanAdapterStart (
     }
     else {
         // release allocated memory
+        nicRxUninitialize(prAdapter);
+        cnmTimerDestroy(prAdapter);
         nicReleaseAdapterMemory(prAdapter);
     }
 
@@ -2109,14 +2107,11 @@ wlanProcessCommandQueue (
                     if (prCmdInfo->pfCmdDoneHandler) {
                         prCmdInfo->pfCmdDoneHandler(prAdapter, prCmdInfo, prCmdInfo->pucInfoBuffer);
                     }
+                    cmdBufFreeCmdInfo(prAdapter, prCmdInfo);
                 }
                 else {
-                    if (prCmdInfo->fgIsOid) {
-                        kalOidComplete(prAdapter->prGlueInfo, prCmdInfo->fgSetQuery, prCmdInfo->u4SetInfoLen, rStatus);
-                    }
+                    wlanReleaseCommand(prAdapter, prCmdInfo);
                 }
-
-                cmdBufFreeCmdInfo(prAdapter, prCmdInfo);
             }
         }
         else {
@@ -2441,11 +2436,12 @@ wlanReleasePendingCMDbyNetwork (
                 if (prCmdInfo->pfCmdTimeoutHandler) {
                     prCmdInfo->pfCmdTimeoutHandler(prAdapter, prCmdInfo);
                 }
-                else
+                else if (prCmdInfo->fgIsOid) {
                     kalOidComplete(prAdapter->prGlueInfo,
                             prCmdInfo->fgSetQuery,
                             0,
                             WLAN_STATUS_FAILURE);
+                }
 
                 cmdBufFreeCmdInfo(prAdapter, prCmdInfo);
             }
@@ -2513,6 +2509,7 @@ wlanReturnPacket (
 
     if (nicRxSetupRFB(prAdapter, prSwRfb)){
         ASSERT(0);
+        nicRxReturnRFB(prAdapter, prSwRfb);
         return;
     }
     nicRxReturnRFB(prAdapter, prSwRfb);
@@ -3183,11 +3180,13 @@ wlanImageSectionDownload (
     }
 
     // 5. Send firmware
-    HAL_PORT_WR(prAdapter,
-            MCR_FWDLDR,
-            prHifTxHeader->u2TxByteCount,
-            (PUINT_8)prHifTxHeader,
-            prAdapter->u4CoalescingBufCachedSize);
+    if (u4Status == WLAN_STATUS_SUCCESS) {
+        HAL_PORT_WR(prAdapter,
+                MCR_FWDLDR,
+                prHifTxHeader->u2TxByteCount,
+                (PUINT_8)prHifTxHeader,
+                prAdapter->u4CoalescingBufCachedSize);
+    }
 
     return u4Status;
 
@@ -3776,6 +3775,17 @@ wlanSetMcuOscStableTime (
 *         WLAN_STATUS_SUCCESS   The request has been processed
 */
 /*----------------------------------------------------------------------------*/
+static VOID
+wlanUpdateNetworkAddressDone(
+    IN P_ADAPTER_T  prAdapter,
+    IN P_CMD_INFO_T prCmdInfo,
+    IN PUINT_8      pucEventBuf
+    )
+{
+    P_WIFI_CMD_T prWifiCmd = (P_WIFI_CMD_T)pucEventBuf;
+    nicCmdEventQueryAddress(prAdapter, prCmdInfo, prWifiCmd->aucBuffer);
+}
+
 WLAN_STATUS
 wlanUpdateNetworkAddress (
     IN P_ADAPTER_T prAdapter
@@ -3882,7 +3892,7 @@ wlanUpdateNetworkAddress (
 #endif
 
     if(wlanSendCommand(prAdapter, prCmdInfo) == WLAN_STATUS_RESOURCES) {
-        prCmdInfo->pfCmdDoneHandler = nicCmdEventQueryAddress;
+        prCmdInfo->pfCmdDoneHandler = wlanUpdateNetworkAddressDone;
         kalEnqueueCommand(prAdapter->prGlueInfo, (P_QUE_ENTRY_T)prCmdInfo);
 
         return WLAN_STATUS_PENDING;
@@ -4114,7 +4124,7 @@ wlanClearScanningResult(
                 if(prAdapter->rWlanInfo.arScanResult[i].u4IELength > 0) {
                     if(prAdapter->rWlanInfo.apucScanResultIEs[i] != &(prAdapter->rWlanInfo.aucScanIEBuf[0])) {
                         // move IEs to head
-                        kalMemCopy(prAdapter->rWlanInfo.aucScanIEBuf,
+                        memmove(prAdapter->rWlanInfo.aucScanIEBuf,
                                 prAdapter->rWlanInfo.apucScanResultIEs[i],
                                 prAdapter->rWlanInfo.arScanResult[i].u4IELength);
                     }
@@ -4195,9 +4205,11 @@ wlanClearBssInScanningResult(
                 u4IEMoveLength = prAdapter->rWlanInfo.u4ScanIEBufferUsage -
                     (((UINT_32)pucIEPtr) + u4IELength - ((UINT_32)(&(prAdapter->rWlanInfo.aucScanIEBuf[0]))));
 
-                kalMemCopy(pucIEPtr,
-                        (PUINT_8)(((UINT_32)pucIEPtr) + u4IELength),
-                        u4IEMoveLength);
+                if (u4IEMoveLength > 0) {
+                    memmove(pucIEPtr,
+                            (PUINT_8)(((UINT_32)pucIEPtr) + u4IELength),
+                            u4IEMoveLength);
+                }
 
                 prAdapter->rWlanInfo.u4ScanIEBufferUsage -= u4IELength;
 
@@ -4209,6 +4221,7 @@ wlanClearBssInScanningResult(
                     }
                 }
             }
+            continue;
         }
 
         i++;

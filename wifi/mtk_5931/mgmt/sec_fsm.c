@@ -249,11 +249,13 @@ secFsmInit (
         prAisSpecBssInfo->u4RsnaLastMICFailTime = 0;
         prAisSpecBssInfo->fgCheckEAPoLTxDone = FALSE;
 
+        cnmTimerStopTimer(prAdapter, &prAdapter->rWifiVar.rAisSpecificBssInfo.rRsnaEAPoLReportTimeoutTimer);
         cnmTimerInitTimer(prAdapter,
                        &prAdapter->rWifiVar.rAisSpecificBssInfo.rRsnaEAPoLReportTimeoutTimer,
                        (PFN_MGMT_TIMEOUT_FUNC)secFsmEventEapolTxTimeout,
                        (UINT_32)prSta);
 
+        cnmTimerStopTimer(prAdapter, &prAdapter->rWifiVar.rAisSpecificBssInfo.rRsnaBlockTrafficTimer);
         cnmTimerInitTimer(prAdapter,
                        &prAdapter->rWifiVar.rAisSpecificBssInfo.rRsnaBlockTrafficTimer,
                        (PFN_MGMT_TIMEOUT_FUNC)secFsmEventEndOfCounterMeasure,
